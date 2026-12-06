@@ -32,7 +32,7 @@
     "directory": "call-log"
   },
   "devDependencies": {
-    "@types/node": "^20.0.0",
-    "typescript": "^5.0.0"
+    "@types/node": "^24.19.4",
+    "typescript": "^6.0.3"
   }
 }

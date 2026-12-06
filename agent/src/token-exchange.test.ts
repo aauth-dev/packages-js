@@ -1,4 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+import type { Mock } from 'vitest'
+
+// vitest 4+ types a bare vi.fn() as Mock<Procedure | Constructable>, which is
+// not callable as FetchLike; this keeps vitest 3's loose mock typing.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type AnyFn = (...args: any[]) => any
 
 const { mockPollDeferred } = vi.hoisted(() => ({
   mockPollDeferred: vi.fn(),
@@ -12,7 +18,7 @@ vi.mock('./deferred.js', async (importOriginal) => ({
 import { exchangeToken, TokenExchangeError } from './token-exchange.js'
 
 describe('exchangeToken', () => {
-  let mockFetch: ReturnType<typeof vi.fn>
+  let mockFetch: Mock<AnyFn>
 
   const metadata = {
     auth_token_endpoint: 'https://auth.example/aauth/token/auth',
@@ -22,7 +28,7 @@ describe('exchangeToken', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
-    mockFetch = vi.fn()
+    mockFetch = vi.fn<AnyFn>()
   })
 
   it('direct grant — 200 returns tokens immediately', async () => {

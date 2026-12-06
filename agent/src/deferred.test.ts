@@ -1,13 +1,19 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import type { Mock } from 'vitest'
+
+// vitest 4+ types a bare vi.fn() as Mock<Procedure | Constructable>, which is
+// not callable as FetchLike; this keeps vitest 3's loose mock typing.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type AnyFn = (...args: any[]) => any
 import { pollDeferred } from './deferred.js'
 
 describe('pollDeferred', () => {
-  let mockFetch: ReturnType<typeof vi.fn>
+  let mockFetch: Mock<AnyFn>
 
   beforeEach(() => {
     vi.clearAllMocks()
     vi.useFakeTimers({ shouldAdvanceTime: true })
-    mockFetch = vi.fn()
+    mockFetch = vi.fn<AnyFn>()
   })
 
   afterEach(() => {
