@@ -9,14 +9,16 @@ const {
   const mockConnect = vi.fn().mockResolvedValue(undefined)
   const mockListTools = vi.fn()
   const mockCallTool = vi.fn()
-  const MockClient = vi.fn().mockImplementation(() => ({
-    connect: mockConnect,
-    listTools: mockListTools,
-    callTool: mockCallTool,
-  }))
+  // Both are constructed with `new`: vitest 4+ needs a `function` implementation
+  // for that (an arrow function or mockReturnValue throws).
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const MockClient = vi.fn(function (..._args: any[]) {
+    return { connect: mockConnect, listTools: mockListTools, callTool: mockCallTool }
+  })
   const mockTransportClose = vi.fn().mockResolvedValue(undefined)
-  const MockStreamableHTTPClientTransport = vi.fn().mockReturnValue({
-    close: mockTransportClose,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const MockStreamableHTTPClientTransport = vi.fn(function (..._args: any[]) {
+    return { close: mockTransportClose }
   })
 
   // Every signed request made through a mocked createSignedFetch, with the key

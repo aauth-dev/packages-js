@@ -1,4 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+import type { Mock } from 'vitest'
+
+// vitest 4+ types a bare vi.fn() as Mock<Procedure | Constructable>, which is
+// not callable as FetchLike; this keeps vitest 3's loose mock typing.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type AnyFn = (...args: any[]) => any
 
 const { mockPollDeferred } = vi.hoisted(() => ({
   mockPollDeferred: vi.fn(),
@@ -33,11 +39,11 @@ function json(body: unknown, init?: ResponseInit): Response {
 }
 
 describe('requestPersonToken', () => {
-  let mockFetch: ReturnType<typeof vi.fn>
+  let mockFetch: Mock<AnyFn>
 
   beforeEach(() => {
     vi.clearAllMocks()
-    mockFetch = vi.fn()
+    mockFetch = vi.fn<AnyFn>()
   })
 
   it('sends the whole consent-flow parameter set the endpoint accepts', async () => {
@@ -348,7 +354,7 @@ describe('requestPersonToken', () => {
 })
 
 describe('createPersonTokenCache', () => {
-  let mockFetch: ReturnType<typeof vi.fn>
+  let mockFetch: Mock<AnyFn>
 
   const cacheFor = () => createPersonTokenCache({
     signedFetch: mockFetch,
@@ -358,7 +364,7 @@ describe('createPersonTokenCache', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
-    mockFetch = vi.fn()
+    mockFetch = vi.fn<AnyFn>()
   })
 
   it('mints once and serves the cached token afterwards', async () => {

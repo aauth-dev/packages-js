@@ -1,4 +1,4 @@
-import { defineConfig } from 'vitest/config'
+import { configDefaults, defineConfig } from 'vitest/config'
 import path from 'path'
 
 export default defineConfig({
@@ -18,11 +18,11 @@ export default defineConfig({
     },
   },
   test: {
+    // vitest 4+ no longer excludes dist/ by default; skip the compiled test copies.
+    exclude: [...configDefaults.exclude, '**/dist/**'],
     pool: 'forks',
-    poolOptions: {
-      forks: {
-        singleFork: true,
-      },
-    },
+    // One test file at a time (YubiKey exclusive access). Replaces vitest 3's
+    // poolOptions.forks.singleFork, which vitest 4 removed.
+    maxWorkers: 1,
   },
 })
