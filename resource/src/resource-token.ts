@@ -91,6 +91,11 @@ export interface ResourceTokenOptions {
   missionExpiresAt?: number
   /** JWT header `kid`. Include it; verifiers select the key by `kid`. */
   kid?: string
+  /**
+   * JWT header `alg`: the fully-specified identifier of the resource's
+   * signing key, such as `ML-DSA-65`. Default `Ed25519` (`SIGNING_ALG`).
+   */
+  alg?: string
   /** Override "now", in seconds. For tests. */
   now?: number
 }
@@ -167,6 +172,7 @@ export async function createResourceToken(
     lifetime = DEFAULT_RESOURCE_TOKEN_LIFETIME,
     missionExpiresAt,
     kid,
+    alg = SIGNING_ALG,
   } = options
 
   if (!isServerIdentifier(resource)) {
@@ -266,8 +272,15 @@ export async function createResourceToken(
     payload.r3_s256 = r3.s256
   }
 
+  if (typeof alg !== 'string' || alg.length === 0 || alg === 'EdDSA' || alg === 'none' || alg.startsWith('HS')) {
+    throw new AAuthTokenError(
+      'invalid_signing_alg',
+      `Resource token alg must be a fully-specified asymmetric identifier, got: ${alg}`,
+    )
+  }
+
   const header: Record<string, unknown> = {
-    alg: SIGNING_ALG,
+    alg,
     typ: TOKEN_TYP.resource,
   }
   if (kid) header.kid = kid

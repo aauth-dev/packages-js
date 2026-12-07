@@ -44,6 +44,9 @@ in the future and `iat` not in the future → key binding (`cnf.jwk` against the
 is supplied (see [Revocation](#revocation)). Nothing is acted on before the signature verifies.
 
 The polymorphic `EdDSA` identifier is rejected in both the JWT header and `cnf.jwk`, per RFC 9864.
+Tokens signed with ML-DSA-65 (RFC 9964) verify through jose. A `cnf.jwk` may be an `OKP`, `EC`,
+`RSA` or `AKP` (ML-DSA) key; the HTTP signature it binds is verified by `@hellocoop/httpsig`, which
+requires an RSA modulus of at least 2048 bits.
 
 ### Key discovery
 
@@ -187,9 +190,9 @@ await createResourceToken(
 `{interaction_endpoint}?code=…` from the resource's published metadata. The nested
 `interaction: { url, code }` claim of 2.x is gone (3.0.0).
 
-The header handed to your signer is `{ alg: 'Ed25519', typ: 'aa-resource+jwt', kid? }`. Sign it as
-given — `alg` is the fully-specified RFC 9864 identifier, and the polymorphic `EdDSA` MUST NOT be
-used.
+The header handed to your signer is `{ alg, typ: 'aa-resource+jwt', kid? }`. `alg` defaults to
+`Ed25519`; pass `alg: 'ML-DSA-65'` when the resource signs with an ML-DSA-65 key. Sign it as given.
+`alg` is a fully-specified RFC 9864 identifier, and the polymorphic `EdDSA` MUST NOT be used.
 
 `presentedToken` is whatever `verifyToken` returned for the request being challenged: a
 `VerifiedPersonToken` on the first challenge of a grant, a `VerifiedAuthToken` on a step-up or

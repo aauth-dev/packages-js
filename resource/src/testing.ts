@@ -19,12 +19,22 @@ export interface TestKeys {
   agentThumbprint: string
 }
 
-export async function createTestKeys(kid = 'issuer-1'): Promise<TestKeys> {
-  const issuer = await generateKeyPair('Ed25519', { extractable: true })
-  const issuerJwk = { ...(await exportJWK(issuer.publicKey)), alg: 'Ed25519', kid }
+export interface TestKeyOptions {
+  /** The issuer's signing algorithm (default Ed25519). */
+  issuerAlg?: 'Ed25519' | 'ML-DSA-65'
+  /** The agent's `cnf` key algorithm (default Ed25519). */
+  agentAlg?: 'Ed25519' | 'RS256' | 'ML-DSA-65'
+}
 
-  const agent = await generateKeyPair('Ed25519', { extractable: true })
-  const agentJwk = { ...(await exportJWK(agent.publicKey)), alg: 'Ed25519' }
+export async function createTestKeys(
+  kid = 'issuer-1',
+  { issuerAlg = 'Ed25519', agentAlg = 'Ed25519' }: TestKeyOptions = {},
+): Promise<TestKeys> {
+  const issuer = await generateKeyPair(issuerAlg, { extractable: true })
+  const issuerJwk = { ...(await exportJWK(issuer.publicKey)), alg: issuerAlg, kid }
+
+  const agent = await generateKeyPair(agentAlg, { extractable: true, modulusLength: 2048 })
+  const agentJwk = { ...(await exportJWK(agent.publicKey)), alg: agentAlg }
 
   return {
     issuerPrivate: issuer.privateKey as CryptoKey,

@@ -174,6 +174,7 @@ function assertUsableConfirmationKey(jwk: unknown, code: string): asserts jwk is
     OKP: ['crv', 'x'],
     EC: ['crv', 'x', 'y'],
     RSA: ['n', 'e'],
+    AKP: ['pub'],
   }
   const members = required[kty]
   if (!members) {
@@ -190,6 +191,10 @@ function assertUsableConfirmationKey(jwk: unknown, code: string): asserts jwk is
   }
   if (kty === 'EC' && k.alg === 'ES256' && k.crv !== 'P-256') {
     throw new AAuthTokenError(code, 'cnf.jwk crv disagrees with alg')
+  }
+  // AKP (RFC 9964) has no curve: alg alone names the ML-DSA parameter set.
+  if (kty === 'AKP' && !/^ML-DSA-(44|65|87)$/.test(k.alg)) {
+    throw new AAuthTokenError(code, 'cnf.jwk alg disagrees with kty')
   }
 }
 
