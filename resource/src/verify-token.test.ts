@@ -146,6 +146,14 @@ describe('person token', () => {
     }
   })
 
+  it('accepts a single-element aud array naming this resource', async () => {
+    const jwt = await signTestJwt(
+      keys.issuerPrivate, 'aa-person+jwt', personClaims({ aud: [RESOURCE] }),
+    )
+    const result = (await verifyToken(opts(jwt))) as VerifiedPersonToken
+    expect(result.aud).toBe(RESOURCE)
+  })
+
   it('rejects scope or account on a person token', async () => {
     const jwt = await signTestJwt(
       keys.issuerPrivate, 'aa-person+jwt', personClaims({ scope: 'notes.write' }),
