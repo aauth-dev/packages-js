@@ -81,6 +81,9 @@ export const yubikeyPivBackend: KeyBackendDriver = {
   },
 
   async generateKey(algorithm: KeyAlgorithm): Promise<KeyReference> {
+    if (algorithm === 'ML-DSA-65') {
+      throw new Error('YubiKey PIV cannot generate ML-DSA-65 keys; use the software keystore')
+    }
     const addon = loadAddon()
     if (!addon) throw new Error('hardware-keys addon not available')
 

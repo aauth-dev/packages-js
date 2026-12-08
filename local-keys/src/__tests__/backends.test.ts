@@ -181,20 +181,10 @@ describe('Secure Enclave Backend', () => {
         expect(reloadedPubJwk.x).toBe(key.publicJwk.x)
         expect(reloadedPubJwk.y).toBe(key.publicJwk.y)
       } finally {
-        // Cleanup - delete the test key via se-helper
-        const { execSync } = await import('node:child_process')
-        const { existsSync } = await import('node:fs')
-        const { join, dirname } = await import('node:path')
-        const { fileURLToPath } = await import('node:url')
-        const dir = dirname(fileURLToPath(import.meta.url))
-        const helper = join(dir, '..', '..', 'bin', 'se-helper')
-        if (existsSync(helper)) {
-          try {
-            execSync(`${helper} delete ${key.keyId}`)
-          } catch {
-            // ignore cleanup errors
-          }
-        }
+        // Delete through the backend, so the same se-helper that created the
+        // key removes it. A different se-helper binary may be refused by the
+        // keychain item's access list, which used to leak test keys.
+        await backend.deleteKey!(key.keyId)
       }
     },
   )

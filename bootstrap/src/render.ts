@@ -122,7 +122,7 @@ EXAMPLE
   $ npx @aauth/bootstrap list
   {
     "keystores": [
-      { "keystore": "software", "description": "Software keys stored in OS keychain", "algorithms": ["Ed25519", "ES256"] }
+      { "keystore": "software", "description": "Software keys stored in OS keychain", "algorithms": ["Ed25519", "ES256", "ML-DSA-65"] }
     ],
     "agentProviders": [
       {
@@ -158,7 +158,14 @@ FLAGS
     Which keystore to use (default: software) — run \`list\` for available keystores
 
   --algorithm <alg>
-    An algorithm the chosen keystore supports (see \`list\`); defaults to the keystore's default
+    An algorithm the chosen keystore supports (see \`list\`). Defaults: Ed25519
+    for software, ES256 for hardware keystores. Software also takes ES256 and,
+    opt-in, ML-DSA-65.
+
+    ML-DSA-65 (software keystore only; needs Node.js 24.7.0 or later): the
+    public key is an AKP JWK (RFC 9964) — kty, alg, pub; no crv or x — and
+    agent tokens confirm a new RS256 (2048-bit RSA) request-signing key each.
+    Resources that don't verify ML-DSA-65 reject this agent.
 
   --person-server <url>
     Person server to bind (default: person.hello.coop)
@@ -173,6 +180,17 @@ EXAMPLE
       { "kid": "bd3f9c…", "keystore": "software",
         "publicJwk": { "kty": "OKP", "crv": "Ed25519", "x": "…", "alg": "Ed25519",
           "aauth": { "device": "mac-mini", "created": "2026-05-22" } } }
+    ]
+  }
+
+  $ npx @aauth/bootstrap create https://descartes.github.io --algorithm ML-DSA-65
+  {
+    …
+    "keys": [
+      { "kid": "2026-12-08_4c1", "keystore": "software",
+        "publicJwk": { "kty": "AKP", "alg": "ML-DSA-65", "pub": "…(2603 characters)…",
+          "kid": "2026-12-08_4c1", "use": "sig",
+          "aauth": { "device": "mac-mini", "created": "2026-12-08" } } }
     ]
   }`,
 
@@ -242,7 +260,8 @@ EXAMPLE
   With one agent provider configured it needs no arguments — the agent provider and
   its agent-id come from config. Output is the agent token (\`signatureKey\`) plus
   the ephemeral private key (\`signingKey\`) you sign requests with — the token's \`cnf\`
-  binds to its public half.
+  binds to its public half. With an ML-DSA-65 agent provider key, \`signingKey\` is
+  a new RS256 key (2048-bit RSA) for each token.
 
   The agent token is not what a resource wants. At a resource it has not used, an
   agent first POSTs this agent token to its person server's \`person_token_endpoint\`
