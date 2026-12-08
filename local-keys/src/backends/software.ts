@@ -3,6 +3,7 @@ import type { JWK } from 'jose'
 import { readKeychain, writeKeychain, deleteKeychain, listAgentUrls } from '../keychain.js'
 import { machineLabel } from '../device-label.js'
 import { publicJwkWithAlg } from '../jwk-alg.js'
+import { assertMlDsaSupported, generateMlDsaKeyPair, mlDsaSupported } from '../ml-dsa.js'
 import type {
   BackendInfo,
   KeyReference,
@@ -24,13 +25,26 @@ export const softwareBackend: KeyBackendDriver = {
     return {
       backend: 'software',
       description: 'Software keys stored in OS keychain',
-      algorithms: ['Ed25519', 'ES256'],
+      // ML-DSA-65 is opt-in and needs Node.js 24.7.0+; list it only where it works.
+      algorithms: mlDsaSupported() ? ['Ed25519', 'ES256', 'ML-DSA-65'] : ['Ed25519', 'ES256'],
       deviceId: 'local',
     }
   },
 
   async generateKey(algorithm: KeyAlgorithm): Promise<KeyReference> {
     const kid = generateKid()
+
+    if (algorithm === 'ML-DSA-65') {
+      // node:crypto, not jose/WebCrypto: no ExperimentalWarning on stderr.
+      const { publicJwk } = generateMlDsaKeyPair('ML-DSA-65')
+      return {
+        backend: 'software',
+        algorithm,
+        keyId: kid,
+        publicJwk: { ...publicJwkWithAlg(publicJwk, undefined, 'generated public key'), kid, use: 'sig' },
+      }
+    }
+
     let alg: string
     let opts: { crv: string; extractable: boolean }
 
@@ -84,8 +98,12 @@ export const softwareBackend: KeyBackendDriver = {
       for (const [kid, jwk] of Object.entries(data.keys)) {
         // The keychain may hold pre-11 JWKs stamped `alg: "EdDSA"`; derive the
         // fully-specified alg from the key material rather than trusting it.
-        const alg: KeyAlgorithm = jwk.crv === 'P-256' ? 'ES256' : 'Ed25519'
-        const { d: _d, ...pub } = jwk
+        // An AKP key names its parameter set in `alg` (RFC 9964); readKeychain
+        // has already rebuilt its `pub` from the stored seed.
+        if (jwk.kty === 'AKP' && (jwk.alg !== 'ML-DSA-65' || typeof jwk.pub !== 'string')) continue
+        const alg: KeyAlgorithm =
+          jwk.kty === 'AKP' ? 'ML-DSA-65' : jwk.crv === 'P-256' ? 'ES256' : 'Ed25519'
+        const { d: _d, priv: _priv, ...pub } = jwk
         try {
           refs.push({
             backend: 'software',
@@ -109,7 +127,11 @@ export const softwareBackend: KeyBackendDriver = {
       if (!data) continue
       const jwk = data.keys[keyId]
       if (jwk) {
-        const { d: _d, ...pub } = jwk
+        if (jwk.kty === 'AKP' && typeof jwk.pub !== 'string') {
+          assertMlDsaSupported()
+          throw new Error(`Software key ${keyId}: cannot rebuild the ML-DSA public key from the stored seed`)
+        }
+        const { d: _d, priv: _priv, ...pub } = jwk
         // Re-derive `alg`: a key stored before -11 carries `EdDSA`, and callers
         // hand this JWK straight to a verifier that rejects it.
         return { ...publicJwkWithAlg(pub, undefined, `keychain key ${keyId}`), use: 'sig' }

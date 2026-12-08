@@ -82,16 +82,38 @@ and doesn't require plugging anything in:
 2. **`yubikey-piv`** — YubiKey PIV slot 9e, no PIN, ES256. Portable across
    machines, but requires the YubiKey to be plugged in to sign. Prefer when the
    user explicitly wants a portable hardware key.
-3. **`software`** — OS keychain, Ed25519 (default) or ES256. Use only if no hardware is present.
+3. **`software`** — OS keychain, Ed25519 (default) or ES256, or ML-DSA-65 as an
+   opt-in (see below). Use only if no hardware is present.
 
 Whatever the keystore, the public JWK you publish carries a fully-specified
-`alg` — `Ed25519` or `ES256`. AAuth rejects the polymorphic `EdDSA` identifier
+`alg` — `Ed25519`, `ES256` or `ML-DSA-65`. AAuth rejects the polymorphic `EdDSA` identifier
 (RFC 9864). If a JWKS you are about to publish says `"alg": "EdDSA"`, it was
 written by an older version — re-read it from `list` before publishing.
 
 Pick the keystore from the `keystores` array that `list` reported. If both
 `secure-enclave` and `yubikey-piv` are available, default to `secure-enclave`
 and offer YubiKey as an alternative for users who want a portable key.
+
+### Opt-in: ML-DSA-65 agent provider key
+
+Use this only when the user asks for an ML-DSA-65 (post-quantum) agent provider
+key. Defaults stay as above.
+
+```
+npx @aauth/bootstrap create https://username.github.io --algorithm ML-DSA-65
+```
+
+- Software keystore only for now. With `--keystore secure-enclave` or
+  `yubikey-piv`, `create` fails: hardware ML-DSA-65 keys are not available yet.
+- Needs Node.js 24.7.0 or later.
+- The public JWK is an AKP key (RFC 9964): `kty: "AKP"`, `alg: "ML-DSA-65"`,
+  `pub`, `kid`, `use`, `aauth`. No `crv`, `x` or `y`. Publish it exactly as
+  printed (the platform skills say how).
+- Each agent token confirms a new RS256 (2048-bit RSA) key, which signs the
+  agent's requests.
+- Person servers and resources that don't verify ML-DSA-65 reject this agent,
+  so step 6 below passes only once both the person server and
+  `whoami.aauth.dev` verify ML-DSA-65.
 
 ## Determining the agent provider URL
 
@@ -205,7 +227,7 @@ When `@aauth/local-keys` signs an agent token it resolves a key automatically:
 
 1. **Fetch JWKS** — `{agentProviderUrl}/.well-known/aauth-agent.json` → `jwks_uri` → JWKS. Tolerates network failure.
 2. **Discover local keys** — scans all keystores; only keys on currently-available hardware are found.
-3. **Match JWKS against local keys** — by JWK thumbprint, preferring hardware.
+3. **Match JWKS against local keys** — by JWK thumbprint, preferring an ML-DSA-65 key, then hardware.
 4. **Fall back to config** — `~/.aauth/config.json`, skipping unavailable keystores.
 5. **Fall back to any local hardware key**, then **any local software key** (just-created, not yet published).
 

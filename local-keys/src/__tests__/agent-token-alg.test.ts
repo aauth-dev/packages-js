@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { createPublicKey, verify } from 'node:crypto'
 import { exportJWK, generateKeyPair, importJWK, jwtVerify } from 'jose'
 import type { JWK } from 'jose'
 
@@ -11,6 +12,8 @@ vi.mock('../resolve-key.js', () => ({ resolveKey: vi.fn() }))
 const { readKeychain } = await import('../keychain.js')
 const { resolveKey } = await import('../resolve-key.js')
 const { signAgentToken } = await import('../agent-token.js')
+const { generateKey } = await import('../keygen.js')
+const { compactAkpPrivateJwk } = await import('../ml-dsa.js')
 
 const AGENT_URL = 'https://agent.example'
 const SUB = 'aauth:test@agent.example'
@@ -104,5 +107,94 @@ describe('agent token algorithm identifiers', () => {
     const result = await signAgentToken({ agentUrl: AGENT_URL, sub: SUB })
     expect(header(result.signatureKey.jwt).alg).toBe('Ed25519')
     vi.restoreAllMocks()
+  })
+})
+
+describe('ML-DSA-65 agent provider key', () => {
+  async function mlDsaKeychainKey(form: 'full' | 'seed') {
+    const { privateJwk, publicJwk } = await generateKey('ML-DSA-65')
+    const kid = privateJwk.kid as string
+    const stored = form === 'seed' ? compactAkpPrivateJwk(privateJwk) : privateJwk
+    vi.mocked(readKeychain).mockReturnValue({ current: kid, keys: { [kid]: stored } })
+    vi.mocked(resolveKey).mockResolvedValue({
+      backend: 'software',
+      keyId: kid,
+      kid,
+      algorithm: 'ML-DSA-65',
+      publicJwk,
+    })
+    return { kid, publicJwk }
+  }
+
+  function verifyMlDsa(jwt: string, publicJwk: JWK): boolean {
+    const [h, p, s] = jwt.split('.')
+    const key = createPublicKey({ key: publicJwk as never, format: 'jwk' })
+    return verify(null, Buffer.from(`${h}.${p}`), key, Buffer.from(s, 'base64url'))
+  }
+
+  for (const form of ['full', 'seed'] as const) {
+    it(`signs with alg=ML-DSA-65 (${form} keychain form) and confirms an RS256 2048-bit cnf key`, async () => {
+      const { kid, publicJwk } = await mlDsaKeychainKey(form)
+
+      const result = await signAgentToken({ agentUrl: AGENT_URL, sub: SUB, personServerUrl: 'https://ps.example' })
+      const jwt = result.signatureKey.jwt
+
+      expect(header(jwt)).toEqual({ alg: 'ML-DSA-65', typ: 'aa-agent+jwt', kid })
+      expect(verifyMlDsa(jwt, publicJwk)).toBe(true)
+
+      const cnf = (JSON.parse(Buffer.from(jwt.split('.')[1], 'base64url').toString()).cnf as { jwk: JWK }).jwk
+      expect(cnf.kty).toBe('RSA')
+      expect(cnf.alg).toBe('RS256')
+      expect(Buffer.from(cnf.n!, 'base64url').length * 8).toBe(2048)
+      expect(Object.keys(cnf).sort()).toEqual(['alg', 'e', 'kty', 'n'])
+
+      expect(result.signingKey.kty).toBe('RSA')
+      expect(result.signingKey.alg).toBe('RS256')
+      expect(result.signingKey.n).toBe(cnf.n)
+      expect(result.signingKey.d).toBeTruthy()
+    })
+  }
+
+  it('verifies in jose, the library @aauth/resource verifies with', async () => {
+    const { publicJwk } = await mlDsaKeychainKey('seed')
+    const result = await signAgentToken({ agentUrl: AGENT_URL, sub: SUB })
+    const { payload, protectedHeader } = await jwtVerify(
+      result.signatureKey.jwt,
+      await importJWK(publicJwk, 'ML-DSA-65'),
+      { algorithms: ['ML-DSA-65'], typ: 'aa-agent+jwt' },
+    )
+    expect(protectedHeader.alg).toBe('ML-DSA-65')
+    expect(payload).toMatchObject({ iss: AGENT_URL, sub: SUB, dwk: 'aauth-agent.json' })
+    expect(payload.exp! - payload.iat!).toBe(3600)
+  })
+
+  it('makes a new cnf key for every agent token', async () => {
+    await mlDsaKeychainKey('full')
+    const a = await signAgentToken({ agentUrl: AGENT_URL, sub: SUB })
+    const b = await signAgentToken({ agentUrl: AGENT_URL, sub: SUB })
+    expect(a.signingKey.n).not.toBe(b.signingKey.n)
+  })
+
+  it('keeps an ES256 cnf key for an ES256 agent provider key', async () => {
+    const { privateKey } = await generateKeyPair('ES256', { extractable: true })
+    const jwk = { ...(await exportJWK(privateKey)), kid: 'kid-1', alg: 'ES256' }
+    vi.mocked(readKeychain).mockReturnValue({ current: 'kid-1', keys: { 'kid-1': jwk } })
+
+    const result = await signAgentToken({ agentUrl: AGENT_URL, sub: SUB })
+    expect(header(result.signatureKey.jwt).alg).toBe('ES256')
+    expect(result.signingKey).toMatchObject({ kty: 'EC', crv: 'P-256', alg: 'ES256' })
+  })
+
+  it('refuses a hardware ML-DSA key with a clear error', async () => {
+    vi.mocked(resolveKey).mockResolvedValue({
+      backend: 'secure-enclave',
+      keyId: 'se-1',
+      kid: 'kid-hw',
+      algorithm: 'ML-DSA-65',
+      publicJwk: {},
+    })
+    await expect(signAgentToken({ agentUrl: AGENT_URL, sub: SUB })).rejects.toThrow(
+      /hardware ML-DSA keys are not supported yet/,
+    )
   })
 })

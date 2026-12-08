@@ -18,9 +18,19 @@ npm install @aauth/local-keys
 |---------|-----------|----------|---------|
 | `yubikey-piv` | ES256, RS256 | Cross-platform | YubiKey slot 9e (no PIN) |
 | `secure-enclave` | ES256 | macOS (Apple Silicon) | Secure Enclave hardware |
-| `software` | Ed25519, ES256 | All | OS keychain |
+| `software` | Ed25519, ES256, ML-DSA-65 (opt-in) | All | OS keychain |
 
-Hardware keys are always preferred over software keys. If a YubiKey is unplugged, signing automatically falls back to the next available key.
+Hardware keys are preferred over software keys. If a YubiKey is unplugged, signing automatically falls back to the next available key.
+
+### ML-DSA-65 (opt-in)
+
+`generateKey('ML-DSA-65')` makes an ML-DSA-65 agent provider key in the software keystore. It needs Node.js 24.7.0 or later; on an older Node.js it throws an error naming the version.
+
+- The public key is an AKP JWK ([RFC 9964](https://www.rfc-editor.org/rfc/rfc9964.html)): `kty: "AKP"`, `alg: "ML-DSA-65"`, `pub`. Its thumbprint covers `alg`, `kty` and `pub`.
+- The OS keychain stores only the 32-byte seed (`{kty, alg, priv, kid, use}`); `pub` is rebuilt on read. A full ML-DSA-65 private JWK is about 2.7 KB, over Windows Credential Manager's 2560-byte limit.
+- Agent tokens are signed through `node:crypto`, so no WebCrypto `ExperimentalWarning` reaches stderr.
+- Each agent token confirms a new RS256 key with a 2048-bit modulus in `cnf.jwk`. Agent provider keys of other types keep their `cnf` key (ES256 for ES256 and RS256 keys, else Ed25519).
+- Hardware ML-DSA keys are not supported yet.
 
 Algorithm identifiers are fully specified per [RFC 9864](https://www.rfc-editor.org/rfc/rfc9864.html), as AAuth -11 §Signature Algorithms requires: `Ed25519`, never the polymorphic `EdDSA`. Every JWK this package emits carries an `alg` that agrees with its `kty`/`crv`, and keys generated before 2.0.0 are normalized on read — see `withFullySpecifiedAlg` / `assertFullySpecifiedAlg`.
 
@@ -42,7 +52,7 @@ const { signingKey, signatureKey } = await createAgentToken({
 // signatureKey: { type: 'jwt', jwt: '...' } signed agent token
 ```
 
-Key resolution is automatic: fetches the agent's published JWKS, matches against local hardware and software keys, prefers hardware, tolerates failures at every step.
+Key resolution is automatic: fetches the agent's published JWKS, matches against local hardware and software keys, prefers an ML-DSA-65 key and then hardware, tolerates failures at every step.
 
 ### `discoverBackends(): BackendInfo[]`
 
@@ -136,7 +146,7 @@ When signing, keys are resolved automatically through this fallback chain:
 4. Fall back to any available hardware key (bootstrap)
 5. Fall back to OS keychain software keys (backward compatibility)
 
-Hardware keys are always preferred. Unavailable backends (e.g. unplugged YubiKey) are gracefully skipped.
+Among published keys, an ML-DSA-65 key is preferred, then hardware over software. Unavailable backends (e.g. unplugged YubiKey) are gracefully skipped.
 
 ## License
 

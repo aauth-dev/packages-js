@@ -1,6 +1,6 @@
 {
   "name": "@aauth/local-keys",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "description": "Manage AAuth agent signing keys across hardware and software backends",
   "type": "module",
   "exports": {

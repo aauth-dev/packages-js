@@ -101,6 +101,15 @@ describe('help text', () => {
     expect(COMMAND_HELP.token).toMatch(/"alg":\s*"Ed25519"/)
   })
 
+  it('`create` help documents the opt-in --algorithm ML-DSA-65 and its AKP public key', () => {
+    expect(COMMAND_HELP.create).toContain('--algorithm ML-DSA-65')
+    expect(COMMAND_HELP.create).toMatch(/software keystore only/)
+    expect(COMMAND_HELP.create).toContain('24.7.0')
+    expect(COMMAND_HELP.create).toMatch(/"kty": "AKP", "alg": "ML-DSA-65", "pub":/)
+    expect(COMMAND_HELP.create).toMatch(/RS256/)
+    expect(COMMAND_HELP.list).toContain('"ML-DSA-65"')
+  })
+
   it('`token` help says the person token, not the agent token, is what a resource sees', () => {
     expect(COMMAND_HELP.token).toContain('person_token_endpoint')
     expect(COMMAND_HELP.token).toMatch(/person token/)

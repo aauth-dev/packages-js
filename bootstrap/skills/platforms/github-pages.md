@@ -76,8 +76,14 @@ Work with `$REPO/.well-known/jwks.json`:
 - Add all public JWKs from step 2 to the `keys` array.
 - If a key with the same `kid` already exists, replace it. Otherwise append.
 - Write the file with `JSON.stringify(jwks, null, 2)`.
+- Copy each public JWK exactly as `create` / `list` printed it. An ML-DSA-65
+  key (`"kty": "AKP"`) has `kty`, `alg: "ML-DSA-65"`, `pub`, `kid`, `use` and
+  `aauth`, and no `crv`, `x` or `y`. Its `pub` is 2603 characters: take the JWK
+  from the JSON with a tool such as `jq`, and don't retype or shorten it.
 
-Each key should have `kty`, `crv`, `x`, `y` (for EC), `kid`, `use`, `alg`, and the `aauth` metadata object.
+Each key should have `kty`, `kid`, `use`, `alg`, the `aauth` metadata object, and its key
+material: `crv` and `x` (OKP, Ed25519), `crv`, `x` and `y` (EC, ES256), or `pub` (AKP,
+ML-DSA-65).
 
 ### 6. Create or update `.well-known/aauth-agent.json`
 
