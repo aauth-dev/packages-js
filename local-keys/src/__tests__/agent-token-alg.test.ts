@@ -41,7 +41,7 @@ beforeEach(() => {
 })
 
 describe('agent token algorithm identifiers', () => {
-  it('signs with alg=Ed25519 and confirms an Ed25519 cnf.jwk', async () => {
+  it('signs with alg=Ed25519 and confirms an RS256 cnf.jwk', async () => {
     const { jwk, publicJwk } = await edKeychainKey('Ed25519')
     vi.mocked(readKeychain).mockReturnValue({ current: 'kid-1', keys: { 'kid-1': jwk } })
 
@@ -55,9 +55,10 @@ describe('agent token algorithm identifiers', () => {
       algorithms: ['Ed25519'],
     })
     expect(payload.iss).toBe(AGENT_URL)
-    expect((payload.cnf as { jwk: JWK }).jwk.alg).toBe('Ed25519')
+    // The cnf key is RS256 whatever the agent provider key's algorithm.
+    expect((payload.cnf as { jwk: JWK }).jwk.alg).toBe('RS256')
     // The ephemeral private key handed to the HTTP-signature layer.
-    expect(result.signingKey.alg).toBe('Ed25519')
+    expect(result.signingKey.alg).toBe('RS256')
   })
 
   it('upgrades a keychain key still stamped with the pre-11 EdDSA', async () => {
@@ -73,7 +74,7 @@ describe('agent token algorithm identifiers', () => {
     const { payload } = await jwtVerify(jwt, await importJWK(publicJwk, 'Ed25519'), {
       algorithms: ['Ed25519'],
     })
-    expect((payload.cnf as { jwk: JWK }).jwk.alg).toBe('Ed25519')
+    expect((payload.cnf as { jwk: JWK }).jwk.alg).toBe('RS256')
   })
 
   it('refuses a keychain key whose alg contradicts its curve', async () => {
@@ -175,14 +176,15 @@ describe('ML-DSA-65 agent provider key', () => {
     expect(a.signingKey.n).not.toBe(b.signingKey.n)
   })
 
-  it('keeps an ES256 cnf key for an ES256 agent provider key', async () => {
+  it('makes an RS256 2048-bit cnf key for an ES256 agent provider key', async () => {
     const { privateKey } = await generateKeyPair('ES256', { extractable: true })
     const jwk = { ...(await exportJWK(privateKey)), kid: 'kid-1', alg: 'ES256' }
     vi.mocked(readKeychain).mockReturnValue({ current: 'kid-1', keys: { 'kid-1': jwk } })
 
     const result = await signAgentToken({ agentUrl: AGENT_URL, sub: SUB })
     expect(header(result.signatureKey.jwt).alg).toBe('ES256')
-    expect(result.signingKey).toMatchObject({ kty: 'EC', crv: 'P-256', alg: 'ES256' })
+    expect(result.signingKey).toMatchObject({ kty: 'RSA', alg: 'RS256' })
+    expect(Buffer.from(result.signingKey.n!, 'base64url').length * 8).toBe(2048)
   })
 
   it('refuses an ML-DSA key from a backend without signMessage', async () => {

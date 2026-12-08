@@ -8,49 +8,31 @@ import { publicJwkWithAlg, normalizeAlgId } from './jwk-alg.js'
 import { assertMlDsaSupported, isMlDsaAlg, signWithMlDsa } from './ml-dsa.js'
 import type { SignAgentTokenOptions, AgentTokenResult, ResolvedKey, KeyBackendDriver } from './types.js'
 
-type EphemeralAlg = 'Ed25519' | 'ES256' | 'RS256'
-
 /** RSA modulus for the RS256 `cnf` key: the RFC 7518 §3.3 floor. */
 const RS256_MODULUS_BITS = 2048
 
 /**
- * The `cnf` key algorithm for an agent provider key algorithm.
+ * Generate the ephemeral key the agent token confirms in `cnf.jwk`: RS256 with
+ * a 2048-bit modulus, a new key for every agent token, whatever the agent
+ * provider key's algorithm.
  *
- * - ML-DSA (opt-in): RS256 with a 2048-bit modulus. ML-DSA-65 as the `cnf` key
- *   would put about 13 KB of signature headers on every request; RS256 keeps
- *   them near 6 KB.
- * - ES256 or RS256: ES256, as before.
- * - Anything else (Ed25519): Ed25519, as before.
- */
-export function ephemeralAlgFor(agentProviderAlg: string): EphemeralAlg {
-  if (isMlDsaAlg(agentProviderAlg)) return 'RS256'
-  if (agentProviderAlg === 'ES256' || agentProviderAlg === 'RS256') return 'ES256'
-  return 'Ed25519'
-}
-
-/**
- * Generate the ephemeral key the agent token confirms in `cnf.jwk`. A new key
- * for every agent token.
+ * RS256 rather than an elliptic curve: Ed25519, ES256 and P-256 are being
+ * deprecated for JOSE. RS256 rather than ML-DSA-65: an ML-DSA-65 `cnf` key
+ * would put about 13 KB of signature headers on every request. Verifiers
+ * reject RSA keys under 2048 bits (RFC 7518 §3.3).
  *
- * Both JWKs carry a fully-specified `alg` (RFC 9864): `@hellocoop/httpsig` 2.0
- * (signature-key -08) takes the signing algorithm from the JWK's `alg` and
- * rejects the polymorphic `EdDSA`, and AAuth -11 §Signature Algorithms requires
- * the same of every key it conveys. `exportJWK` sets no `alg` at all, so it is
- * derived from the key material here (and supplied for RSA, which the material
- * doesn't determine).
+ * Both JWKs carry `alg: "RS256"` (RFC 9864): `@hellocoop/httpsig` takes the
+ * signing algorithm from the JWK's `alg`, and `exportJWK` sets none.
  */
-async function generateEphemeralKey(alg: EphemeralAlg) {
+async function generateEphemeralKey() {
   // jose 6: keys are non-extractable by default, and these are exported to JWK below
-  const opts =
-    alg === 'RS256'
-      ? { modulusLength: RS256_MODULUS_BITS, extractable: true }
-      : alg === 'ES256'
-        ? { crv: 'P-256', extractable: true }
-        : { crv: 'Ed25519', extractable: true }
-  const { publicKey, privateKey } = await generateKeyPair(alg, opts)
+  const { publicKey, privateKey } = await generateKeyPair('RS256', {
+    modulusLength: RS256_MODULUS_BITS,
+    extractable: true,
+  })
   return {
-    privateJwk: publicJwkWithAlg(await exportJWK(privateKey), alg, 'ephemeral private key'),
-    publicJwk: publicJwkWithAlg(await exportJWK(publicKey), alg, 'ephemeral public key'),
+    privateJwk: publicJwkWithAlg(await exportJWK(privateKey), 'RS256', 'ephemeral private key'),
+    publicJwk: publicJwkWithAlg(await exportJWK(publicKey), 'RS256', 'ephemeral public key'),
   }
 }
 
@@ -119,7 +101,7 @@ async function signWithSoftwareKey(
   const mlDsa = isMlDsaAlg(alg)
   if (mlDsa) assertMlDsaSupported()
 
-  const { privateJwk: ephPrivJwk, publicJwk: ephPubJwk } = await generateEphemeralKey(ephemeralAlgFor(alg))
+  const { privateJwk: ephPrivJwk, publicJwk: ephPubJwk } = await generateEphemeralKey()
 
   const now = Math.floor(Date.now() / 1000)
 
@@ -177,8 +159,8 @@ async function signWithBackendKey(
     )
   }
 
-  // Ephemeral signing key — always software (see ephemeralAlgFor)
-  const { privateJwk: ephPrivJwk, publicJwk: ephPubJwk } = await generateEphemeralKey(ephemeralAlgFor(alg))
+  // Ephemeral signing key: always software, always RS256 (see generateEphemeralKey)
+  const { privateJwk: ephPrivJwk, publicJwk: ephPubJwk } = await generateEphemeralKey()
 
   const now = Math.floor(Date.now() / 1000)
 

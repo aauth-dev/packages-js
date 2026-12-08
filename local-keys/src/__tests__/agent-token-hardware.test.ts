@@ -35,7 +35,7 @@ describe('Agent Token with YubiKey PIV', () => {
       })
 
       expect(result.signingKey).toBeDefined()
-      expect(result.signingKey.kty).toBe('EC')
+      expect(result.signingKey).toMatchObject({ kty: 'RSA', alg: 'RS256' })
       expect(result.signatureKey.type).toBe('jwt')
 
       // Verify JWT with YubiKey public key
@@ -122,7 +122,7 @@ describe('Agent Token with Secure Enclave', () => {
         lifetime: 7200,
       })
 
-      expect(result.signingKey.kty).toBe('EC')
+      expect(result.signingKey).toMatchObject({ kty: 'RSA', alg: 'RS256' })
 
       // Decode the JWT header to find the kid, then verify with SE public key
       const [headerB64] = result.signatureKey.jwt.split('.')
