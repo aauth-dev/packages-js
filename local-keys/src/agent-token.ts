@@ -6,7 +6,7 @@ import { getBackend } from './backends/index.js'
 import { resolveKey } from './resolve-key.js'
 import { publicJwkWithAlg, normalizeAlgId } from './jwk-alg.js'
 import { assertMlDsaSupported, isMlDsaAlg, signWithMlDsa } from './ml-dsa.js'
-import type { SignAgentTokenOptions, AgentTokenResult, ResolvedKey } from './types.js'
+import type { SignAgentTokenOptions, AgentTokenResult, ResolvedKey, KeyBackendDriver } from './types.js'
 
 type EphemeralAlg = 'Ed25519' | 'ES256' | 'RS256'
 
@@ -65,7 +65,11 @@ function b64url(value: unknown): string {
  * 1. Fetches {agentUrl}/.well-known/aauth-agent.json → JWKS
  * 2. Matches JWKS against local hardware + software keys
  * 3. Falls back to config, then keychain, then any available hardware key
- * 4. Prefers hardware keys over software keys
+ * 4. Prefers an ML-DSA-65 key, then hardware keys over software keys
+ *
+ * An ML-DSA key is signed through its backend's `signMessage` whenever the
+ * backend implements it (the hook for hardware ML-DSA, e.g. a Secure Enclave
+ * backend); otherwise a software key signs here with `node:crypto`.
  */
 export async function signAgentToken(
   options: SignAgentTokenOptions,
@@ -75,14 +79,18 @@ export async function signAgentToken(
   const personServerUrl = psOverride ?? agentConfig?.personServerUrl
 
   const resolved = await resolveKey(agentUrl)
+  const driver = getBackend(resolved.backend)
+  const signsWholeMessage =
+    isMlDsaAlg(normalizeAlgId(resolved.algorithm)) && typeof driver.signMessage === 'function'
 
-  // Software keys in the OS keychain sign via jose (they have the private JWK)
-  if (resolved.backend === 'software') {
+  // Software keys in the OS keychain sign here (they have the private JWK),
+  // unless the backend signs ML-DSA messages itself.
+  if (resolved.backend === 'software' && !signsWholeMessage) {
     return signWithSoftwareKey(agentUrl, sub, lifetime, resolved.kid, personServerUrl)
   }
 
-  // Hardware keys sign via raw hash
-  return signWithHardwareKey(resolved, { agentUrl, sub, lifetime, personServerUrl })
+  // Backend keys sign a SHA-256 hash (signHash), or the whole message for ML-DSA (signMessage)
+  return signWithBackendKey(resolved, driver, { agentUrl, sub, lifetime, personServerUrl })
 }
 
 async function signWithSoftwareKey(
@@ -144,8 +152,9 @@ async function signWithSoftwareKey(
   }
 }
 
-async function signWithHardwareKey(
+async function signWithBackendKey(
   resolved: ResolvedKey,
+  driver: KeyBackendDriver,
   opts: {
     agentUrl: string
     sub: string
@@ -154,17 +163,17 @@ async function signWithHardwareKey(
   },
 ): Promise<AgentTokenResult> {
   const { agentUrl, sub, lifetime, personServerUrl } = opts
-  const driver = getBackend(resolved.backend)
 
   // A pre-11 config entry can still say "EdDSA"; never put that in a header.
   const alg = normalizeAlgId(resolved.algorithm)
 
-  // Hardware keys sign a SHA-256 hash; ML-DSA signs the whole message, and no
-  // hardware backend here can do it yet.
-  if (isMlDsaAlg(alg)) {
+  // ML-DSA signs the whole message, not a SHA-256 hash, so the backend must
+  // implement signMessage.
+  const mlDsa = isMlDsaAlg(alg)
+  if (mlDsa && !driver.signMessage) {
     throw new Error(
-      `${resolved.backend} key ${resolved.keyId} is ${alg}: hardware ML-DSA keys are not supported yet. ` +
-        'Use the software keystore for ML-DSA-65.',
+      `${resolved.backend} key ${resolved.keyId} is ${alg}, and the ${resolved.backend} backend ` +
+        'cannot sign ML-DSA (no signMessage). Use the software keystore for ML-DSA-65.',
     )
   }
 
@@ -194,8 +203,9 @@ async function signWithHardwareKey(
   const payloadB64 = Buffer.from(JSON.stringify(payload)).toString('base64url')
   const signingInput = `${headerB64}.${payloadB64}`
 
-  const hash = createHash('sha256').update(signingInput).digest()
-  const { signature } = await driver.signHash(resolved.keyId, hash)
+  const { signature } = mlDsa
+    ? await driver.signMessage!(resolved.keyId, Buffer.from(signingInput))
+    : await driver.signHash(resolved.keyId, createHash('sha256').update(signingInput).digest())
   const sigB64 = Buffer.from(signature).toString('base64url')
 
   return {

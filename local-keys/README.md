@@ -30,7 +30,7 @@ Hardware keys are preferred over software keys. If a YubiKey is unplugged, signi
 - The OS keychain stores only the 32-byte seed (`{kty, alg, priv, kid, use}`); `pub` is rebuilt on read. A full ML-DSA-65 private JWK is about 2.7 KB, over Windows Credential Manager's 2560-byte limit.
 - Agent tokens are signed through `node:crypto`, so no WebCrypto `ExperimentalWarning` reaches stderr.
 - Each agent token confirms a new RS256 key with a 2048-bit modulus in `cnf.jwk`. Agent provider keys of other types keep their `cnf` key (ES256 for ES256 and RS256 keys, else Ed25519).
-- Hardware ML-DSA keys are not supported yet.
+- No hardware backend generates ML-DSA keys yet. `KeyBackendDriver` has an optional `signMessage(keyId, message)` for algorithms that sign the whole message rather than a SHA-256 hash; `signAgentToken` signs an ML-DSA agent token through it whenever the key's backend implements it, and otherwise signs a software key with `node:crypto`.
 
 Algorithm identifiers are fully specified per [RFC 9864](https://www.rfc-editor.org/rfc/rfc9864.html), as AAuth -11 §Signature Algorithms requires: `Ed25519`, never the polymorphic `EdDSA`. Every JWK this package emits carries an `alg` that agrees with its `kty`/`crv`, and keys generated before 2.0.0 are normalized on read — see `withFullySpecifiedAlg` / `assertFullySpecifiedAlg`.
 

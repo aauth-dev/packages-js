@@ -13,7 +13,7 @@ const { readKeychain } = await import('../keychain.js')
 const { resolveKey } = await import('../resolve-key.js')
 const { signAgentToken } = await import('../agent-token.js')
 const { generateKey } = await import('../keygen.js')
-const { compactAkpPrivateJwk } = await import('../ml-dsa.js')
+const { compactAkpPrivateJwk, signWithMlDsa } = await import('../ml-dsa.js')
 
 const AGENT_URL = 'https://agent.example'
 const SUB = 'aauth:test@agent.example'
@@ -185,7 +185,7 @@ describe('ML-DSA-65 agent provider key', () => {
     expect(result.signingKey).toMatchObject({ kty: 'EC', crv: 'P-256', alg: 'ES256' })
   })
 
-  it('refuses a hardware ML-DSA key with a clear error', async () => {
+  it('refuses an ML-DSA key from a backend without signMessage', async () => {
     vi.mocked(resolveKey).mockResolvedValue({
       backend: 'secure-enclave',
       keyId: 'se-1',
@@ -193,8 +193,84 @@ describe('ML-DSA-65 agent provider key', () => {
       algorithm: 'ML-DSA-65',
       publicJwk: {},
     })
+    // secure-enclave.ts has no signMessage yet.
     await expect(signAgentToken({ agentUrl: AGENT_URL, sub: SUB })).rejects.toThrow(
-      /hardware ML-DSA keys are not supported yet/,
+      /secure-enclave backend cannot sign ML-DSA \(no signMessage\)/,
     )
+  })
+})
+
+describe('backend signMessage hook for ML-DSA keys', () => {
+  /** A backend that holds an ML-DSA-65 key and signs whole messages, as hardware would. */
+  async function messageSigningBackend() {
+    const { privateJwk, publicJwk } = await generateKey('ML-DSA-65')
+    const signMessage = vi.fn(async (_keyId: string, message: Buffer) => ({
+      signature: signWithMlDsa(privateJwk, message),
+      algorithm: 'ML-DSA-65' as const,
+    }))
+    const signHash = vi.fn(async () => {
+      throw new Error('signHash must not be used for ML-DSA')
+    })
+    const driver = {
+      discover: () => null,
+      generateKey: vi.fn(),
+      signHash,
+      signMessage,
+      listKeys: vi.fn(async () => []),
+      getPublicKey: vi.fn(),
+      getDeviceLabel: () => 'test',
+    }
+    return { driver, signMessage, signHash, publicJwk }
+  }
+
+  it('signs the whole signing input through signMessage, with an RS256 cnf key', async () => {
+    const { driver, signMessage, signHash, publicJwk } = await messageSigningBackend()
+    vi.mocked(resolveKey).mockResolvedValue({
+      backend: 'secure-enclave',
+      keyId: 'se-ml-1',
+      kid: 'kid-hw-ml',
+      algorithm: 'ML-DSA-65',
+      publicJwk,
+    })
+    const backends = await import('../backends/index.js')
+    vi.spyOn(backends, 'getBackend').mockReturnValue(driver)
+    try {
+      const result = await signAgentToken({ agentUrl: AGENT_URL, sub: SUB })
+      const jwt = result.signatureKey.jwt
+      const [h, p] = jwt.split('.')
+
+      expect(signMessage).toHaveBeenCalledOnce()
+      expect(signMessage.mock.calls[0][0]).toBe('se-ml-1')
+      expect(signMessage.mock.calls[0][1].toString()).toBe(`${h}.${p}`)
+      expect(signHash).not.toHaveBeenCalled()
+
+      expect(header(jwt)).toEqual({ alg: 'ML-DSA-65', typ: 'aa-agent+jwt', kid: 'kid-hw-ml' })
+      const key = createPublicKey({ key: publicJwk as never, format: 'jwk' })
+      expect(verify(null, Buffer.from(`${h}.${p}`), key, Buffer.from(jwt.split('.')[2], 'base64url'))).toBe(true)
+      expect(result.signingKey).toMatchObject({ kty: 'RSA', alg: 'RS256' })
+    } finally {
+      vi.restoreAllMocks()
+    }
+  })
+
+  it('uses signMessage for a software-resolved ML-DSA key when the backend implements it', async () => {
+    const { driver, signMessage, publicJwk } = await messageSigningBackend()
+    vi.mocked(readKeychain).mockClear()
+    vi.mocked(resolveKey).mockResolvedValue({
+      backend: 'software',
+      keyId: 'sw-ml-1',
+      kid: 'sw-ml-1',
+      algorithm: 'ML-DSA-65',
+      publicJwk,
+    })
+    const backends = await import('../backends/index.js')
+    vi.spyOn(backends, 'getBackend').mockReturnValue(driver)
+    try {
+      await signAgentToken({ agentUrl: AGENT_URL, sub: SUB })
+      expect(signMessage).toHaveBeenCalledOnce()
+      expect(readKeychain).not.toHaveBeenCalled()
+    } finally {
+      vi.restoreAllMocks()
+    }
   })
 })
