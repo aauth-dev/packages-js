@@ -154,6 +154,12 @@ export function createAAuthFetch(options: AAuthFetchOptions): FetchLike {
     const urlStr = typeof url === 'string' ? url : url.toString()
     const resourceOrigin = new URL(urlStr).origin
 
+    // A poll presents the same type of credential as the request that
+    // received the 202 (#pending-url-security): the token it carried, or the
+    // agent token when it carried none.
+    const pollWith = (token: string | undefined): FetchLike =>
+      token ? (u, i) => fetchWithToken(u, i, token, getKeyMaterial, onSigned) : signedFetch
+
     // Send a resource token to the PS with the token the agent presented,
     // cache the auth token, and retry the original request with it.
     const exchangeAndRetry = async (resourceToken: string, presented: string): Promise<Response> => {
@@ -223,7 +229,7 @@ export function createAAuthFetch(options: AAuthFetchOptions): FetchLike {
         },
       })
       cacheOpaqueToken(opaqueCache, resourceOrigin, retryResponse, onOpaqueToken)
-      return handleResourceInteraction(retryResponse, signedFetch, onInteraction, onClarification)
+      return handleResourceInteraction(retryResponse, pollWith(result.authToken), onInteraction, onClarification)
     }
 
     // Seed a provided AAuth-Access token (two-party reuse) so the first request
@@ -245,7 +251,7 @@ export function createAAuthFetch(options: AAuthFetchOptions): FetchLike {
       const response = await fetchWithToken(url, init, cached.authToken, getKeyMaterial, onSigned)
       if (response.status !== 401) {
         cacheOpaqueToken(opaqueCache, resourceOrigin, response, onOpaqueToken)
-        return handleResourceInteraction(response, signedFetch, onInteraction, onClarification)
+        return handleResourceInteraction(response, pollWith(cached.authToken), onInteraction, onClarification)
       }
       // clock_skew: the resource's clock, not our token, is the problem. A
       // fresh token carries the same skew, so keep what we have and let the
@@ -270,7 +276,9 @@ export function createAAuthFetch(options: AAuthFetchOptions): FetchLike {
       const response = await fetchWithOpaqueToken(url, init, cachedOpaque.token, getKeyMaterial, onSigned)
       if (response.status !== 401) {
         cacheOpaqueToken(opaqueCache, resourceOrigin, response, onOpaqueToken)
-        return handleResourceInteraction(response, signedFetch, onInteraction, onClarification)
+        const opaque = cachedOpaque.token
+        const pollWithOpaque: FetchLike = (u, i) => fetchWithOpaqueToken(u, i, opaque, getKeyMaterial, onSigned)
+        return handleResourceInteraction(response, pollWithOpaque, onInteraction, onClarification)
       }
       // Access token rejected — remove and proceed
       opaqueCache.delete(resourceOrigin)
@@ -367,7 +375,7 @@ export function createAAuthFetch(options: AAuthFetchOptions): FetchLike {
     }
 
     // 202 with interaction: resource-level interaction (two-party mode)
-    const terminalResponse = await handleResourceInteraction(response, signedFetch, onInteraction, onClarification)
+    const terminalResponse = await handleResourceInteraction(response, pollWith(presentedToken), onInteraction, onClarification)
     cacheOpaqueToken(opaqueCache, resourceOrigin, terminalResponse, onOpaqueToken)
     return terminalResponse
   }
