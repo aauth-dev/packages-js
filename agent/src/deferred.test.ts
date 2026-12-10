@@ -143,7 +143,7 @@ describe('pollDeferred', () => {
   })
 
   it('polls 202 then returns terminal 200', async () => {
-    const pending = new Response(null, { status: 202, headers: { 'Retry-After': '1' } })
+    const pending = new Response(null, { status: 202, headers: { 'Retry-After': '1', Location: 'https://auth.example/pending/abc' } })
     const done = new Response('{"auth_token":"tok"}', { status: 200 })
     mockFetch.mockResolvedValueOnce(pending).mockResolvedValueOnce(done)
 
@@ -156,8 +156,23 @@ describe('pollDeferred', () => {
     expect(mockFetch).toHaveBeenCalledTimes(2)
   })
 
+  it('ends polling on a 202 without Location: it is the result', async () => {
+    // #pending-response: a 202 without Location, such as a held invocation's
+    // own 202, is the response to the request and ends polling.
+    const result202 = new Response('{"job":"queued"}', { status: 202 })
+    mockFetch.mockResolvedValueOnce(result202)
+
+    const result = await pollDeferred({
+      signedFetch: mockFetch,
+      locationUrl: 'https://auth.example/pending/123',
+    })
+
+    expect(result.response).toBe(result202)
+    expect(mockFetch).toHaveBeenCalledOnce()
+  })
+
   it('handles multiple 202 then 200', async () => {
-    const make202 = () => new Response(null, { status: 202, headers: { 'Retry-After': '1' } })
+    const make202 = () => new Response(null, { status: 202, headers: { 'Retry-After': '1', Location: 'https://auth.example/pending/abc' } })
     const done = new Response('ok', { status: 200 })
     mockFetch
       .mockResolvedValueOnce(make202())
@@ -195,7 +210,7 @@ describe('pollDeferred', () => {
       status: 202,
       headers: {
         'aauth-requirement': 'requirement=interaction; url="https://auth.example/interact"; code="WXYZ5678"',
-        'Retry-After': '1',
+        'Retry-After': '1', Location: 'https://auth.example/pending/abc',
       },
     })
     const done = new Response('ok', { status: 200 })
@@ -220,7 +235,7 @@ describe('pollDeferred', () => {
         status: 202,
         headers: {
           'aauth-requirement': 'requirement=interaction; url="https://auth.example/interact"; code="WXYZ5678"',
-          'Retry-After': '1',
+          'Retry-After': '1', Location: 'https://auth.example/pending/abc',
         },
       })
     mockFetch
@@ -245,7 +260,7 @@ describe('pollDeferred', () => {
         status: 202,
         headers: {
           'aauth-requirement': `requirement=interaction; url="https://auth.example/interact"; code="${code}"`,
-          'Retry-After': '1',
+          'Retry-After': '1', Location: 'https://auth.example/pending/abc',
         },
       })
     mockFetch
@@ -272,7 +287,7 @@ describe('pollDeferred', () => {
       status: 202,
       headers: {
         'aauth-requirement': 'requirement=interaction; url="https://auth.example/interact"; code="ABCD1234"',
-        'Retry-After': '1',
+        'Retry-After': '1', Location: 'https://auth.example/pending/abc',
       },
     })
     mockFetch.mockResolvedValueOnce(pending).mockResolvedValueOnce(new Response('ok', { status: 200 }))
@@ -296,7 +311,7 @@ describe('pollDeferred', () => {
         status: 202,
         headers: {
           'Content-Type': 'application/json',
-          'Retry-After': '1',
+          'Retry-After': '1', Location: 'https://auth.example/pending/abc',
         },
       },
     )
@@ -327,7 +342,7 @@ describe('pollDeferred', () => {
   })
 
   it('handles 503 with backoff', async () => {
-    const svc503 = new Response(null, { status: 503, headers: { 'Retry-After': '1' } })
+    const svc503 = new Response(null, { status: 503, headers: { 'Retry-After': '1', Location: 'https://auth.example/pending/abc' } })
     const done = new Response('ok', { status: 200 })
     mockFetch.mockResolvedValueOnce(svc503).mockResolvedValueOnce(done)
 
@@ -343,7 +358,7 @@ describe('pollDeferred', () => {
   it('times out and throws', async () => {
     // Always return 202
     mockFetch.mockImplementation(async () =>
-      new Response(null, { status: 202, headers: { 'Retry-After': '1' } }),
+      new Response(null, { status: 202, headers: { 'Retry-After': '1', Location: 'https://auth.example/pending/abc' } }),
     )
 
     await expect(

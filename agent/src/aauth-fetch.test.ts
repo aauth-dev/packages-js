@@ -176,6 +176,64 @@ describe('createAAuthFetch', () => {
     }))
   })
 
+  it('polls a resource 202 with the person token the request carried', async () => {
+    // #pending-url-security: a poll presents the same type of credential as
+    // the request that received the 202.
+    mockHttpSigFetch.mockResolvedValueOnce(new Response('', {
+      status: 401,
+      headers: { 'aauth-requirement': 'requirement=person-token' },
+    }))
+    mockPersonTokenGet.mockResolvedValueOnce('eyJ.person.token')
+    mockHttpSigFetch.mockResolvedValueOnce(new Response(null, {
+      status: 202,
+      headers: {
+        Location: 'https://resource.example/pending/xyz',
+        'aauth-requirement': 'requirement=interaction; url="https://resource.example/interact"; code="CODE1234"',
+      },
+    }))
+    mockHttpSigFetch.mockResolvedValueOnce(new Response('ok', { status: 200 }))
+    mockPollDeferred.mockImplementationOnce(async ({ signedFetch, locationUrl }) => ({
+      response: await signedFetch(locationUrl, { method: 'GET' }),
+    }))
+
+    const fetch = createAAuthFetch({
+      getKeyMaterial,
+      personServerUrl: 'https://auth.example',
+      missionS256: MISSION,
+    })
+    const result = await fetch('https://resource.example/api')
+
+    expect(result.status).toBe(200)
+    expect(lastCall().signatureKey).toEqual({ type: 'jwt', jwt: 'eyJ.person.token' })
+  })
+
+  it('bounds and narrates a resource 202 poll like a PS one (#25)', async () => {
+    // With onEvent set, the signed fetch asks httpsig for what it sent.
+    mockHttpSigFetch.mockResolvedValueOnce({
+      response: new Response(null, {
+        status: 202,
+        headers: {
+          Location: 'https://resource.example/pending/xyz',
+          'aauth-requirement': 'requirement=interaction; url="https://resource.example/interact"; code="CODE1234"',
+        },
+      }),
+      sent: { method: 'GET', url: 'https://resource.example/api', headers: new Headers() },
+    })
+    mockPollDeferred.mockResolvedValueOnce({ response: new Response('ok', { status: 200 }) })
+    const onEvent = vi.fn()
+
+    const fetch = createAAuthFetch({ getKeyMaterial, onEvent, maxPollDuration: 20 })
+    const result = await fetch('https://resource.example/api')
+
+    expect(result.status).toBe(200)
+    expect(mockPollDeferred).toHaveBeenCalledWith(expect.objectContaining({
+      locationUrl: 'https://resource.example/pending/xyz',
+      onEvent,
+      maxPollDuration: 20,
+      sentTracker: expect.any(Object),
+    }))
+  })
+
   it('caches auth token and reuses on second request', async () => {
     // -11: the resource challenges for a person token first, and only a
     // request carrying one draws the auth-token challenge — the resource token
