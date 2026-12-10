@@ -6,7 +6,7 @@ import { exchangeToken } from './token-exchange.js'
 import type { PersonServerMetadata } from './token-exchange.js'
 import { createPersonTokenCache } from './person-token.js'
 import type { PersonTokenCache } from './person-token.js'
-import { pollDeferred } from './deferred.js'
+import { pollDeferred, type DeferredOptions } from './deferred.js'
 import {
   summarizeResponseHeaders,
   decodeSignatureKey,
@@ -112,6 +112,9 @@ export function createAAuthFetch(options: AAuthFetchOptions): FetchLike {
   // it to undefined before an awaited call that mutates it via callback.
   const sentTracker: { latest: CapturedSent | undefined } = { latest: undefined }
   const onSigned = onEvent ? (sent: CapturedSent) => { sentTracker.latest = sent } : undefined
+  // A resource that defers with its own 202 is polled with the same bounds and
+  // events as a PS deferral (#25).
+  const resourcePoll: ResourcePollOptions = { onInteraction, onClarification, onEvent, maxPollDuration, sentTracker }
 
   // Two flavours of signed fetch. Resource-facing requests sign the base
   // components only — a resource states any extra it needs through
@@ -229,7 +232,7 @@ export function createAAuthFetch(options: AAuthFetchOptions): FetchLike {
         },
       })
       cacheOpaqueToken(opaqueCache, resourceOrigin, retryResponse, onOpaqueToken)
-      return handleResourceInteraction(retryResponse, pollWith(result.authToken), onInteraction, onClarification)
+      return handleResourceInteraction(retryResponse, pollWith(result.authToken), resourcePoll)
     }
 
     // Seed a provided AAuth-Access token (two-party reuse) so the first request
@@ -251,7 +254,7 @@ export function createAAuthFetch(options: AAuthFetchOptions): FetchLike {
       const response = await fetchWithToken(url, init, cached.authToken, getKeyMaterial, onSigned)
       if (response.status !== 401) {
         cacheOpaqueToken(opaqueCache, resourceOrigin, response, onOpaqueToken)
-        return handleResourceInteraction(response, pollWith(cached.authToken), onInteraction, onClarification)
+        return handleResourceInteraction(response, pollWith(cached.authToken), resourcePoll)
       }
       // clock_skew: the resource's clock, not our token, is the problem. A
       // fresh token carries the same skew, so keep what we have and let the
@@ -278,7 +281,7 @@ export function createAAuthFetch(options: AAuthFetchOptions): FetchLike {
         cacheOpaqueToken(opaqueCache, resourceOrigin, response, onOpaqueToken)
         const opaque = cachedOpaque.token
         const pollWithOpaque: FetchLike = (u, i) => fetchWithOpaqueToken(u, i, opaque, getKeyMaterial, onSigned)
-        return handleResourceInteraction(response, pollWithOpaque, onInteraction, onClarification)
+        return handleResourceInteraction(response, pollWithOpaque, resourcePoll)
       }
       // Access token rejected — remove and proceed
       opaqueCache.delete(resourceOrigin)
@@ -375,11 +378,16 @@ export function createAAuthFetch(options: AAuthFetchOptions): FetchLike {
     }
 
     // 202 with interaction: resource-level interaction (two-party mode)
-    const terminalResponse = await handleResourceInteraction(response, pollWith(presentedToken), onInteraction, onClarification)
+    const terminalResponse = await handleResourceInteraction(response, pollWith(presentedToken), resourcePoll)
     cacheOpaqueToken(opaqueCache, resourceOrigin, terminalResponse, onOpaqueToken)
     return terminalResponse
   }
 }
+
+type ResourcePollOptions = Pick<
+  DeferredOptions,
+  'onInteraction' | 'onClarification' | 'onEvent' | 'maxPollDuration' | 'sentTracker'
+>
 
 /**
  * Handle 202 resource-level interaction by polling.
@@ -387,8 +395,7 @@ export function createAAuthFetch(options: AAuthFetchOptions): FetchLike {
 async function handleResourceInteraction(
   response: Response,
   signedFetch: FetchLike,
-  onInteraction?: (url: string, code: string) => void,
-  onClarification?: (question: string) => Promise<string>,
+  pollOptions: ResourcePollOptions,
 ): Promise<Response> {
   if (response.status !== 202) {
     return response
@@ -419,8 +426,7 @@ async function handleResourceInteraction(
     locationUrl,
     interactionUrl,
     interactionCode,
-    onInteraction,
-    onClarification,
+    ...pollOptions,
   })
 
   return result.response
