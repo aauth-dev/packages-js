@@ -154,6 +154,15 @@ describe('person token', () => {
     expect(result.aud).toBe(RESOURCE)
   })
 
+  it.each([
+    [[RESOURCE, 'https://other.example']],
+    [[5]],
+    [5],
+  ])('rejects aud %j as not naming exactly one resource', async (aud) => {
+    const jwt = await signTestJwt(keys.issuerPrivate, 'aa-person+jwt', personClaims({ aud }))
+    await expect(verifyToken(opts(jwt))).rejects.toMatchObject({ code: 'invalid_person_token' })
+  })
+
   it('rejects scope or account on a person token', async () => {
     const jwt = await signTestJwt(
       keys.issuerPrivate, 'aa-person+jwt', personClaims({ scope: 'notes.write' }),

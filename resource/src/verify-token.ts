@@ -370,9 +370,16 @@ export async function verifyToken(options: VerifyTokenOptions): Promise<Verified
   // REQUIRED on all three: the agent identifier, or the directed person identifier.
   const sub = requireString(claims, 'sub', code)
 
-  if (kind !== 'agent' && !claims.aud) throw new AAuthTokenError(code, 'Missing required claim: aud')
-  if (kind === 'person') requireString(claims, 'jti', code)
-  if (kind === 'auth') requireString(claims, 'ps', code)
+  if (kind === 'person') {
+    const aud = claims.aud
+    const oneAud = typeof aud === 'string' || (Array.isArray(aud) && aud.length === 1 && typeof aud[0] === 'string')
+    if (!oneAud) throw new AAuthTokenError(code, 'A person token names exactly one aud')
+    requireString(claims, 'jti', code)
+  }
+  if (kind === 'auth') {
+    if (!claims.aud) throw new AAuthTokenError(code, 'Missing required claim: aud')
+    requireString(claims, 'ps', code)
+  }
 
   const now = options.now ?? nowSeconds()
 
