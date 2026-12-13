@@ -15,6 +15,7 @@ import {
   signAgentToken,
   validateUrl,
   ensureAgentUrls,
+  assertMlDsaSupported,
 } from '@aauth/local-keys'
 import type { LocalKeyMeta, KeychainData } from '@aauth/local-keys'
 import { deleteAgent, uninstall, listBackups } from './teardown.js'
@@ -68,12 +69,15 @@ function flagStr(flags: Record<string, string | boolean>, key: string): string |
 
 /** Best-effort public JWK for a configured key (software from keychain, hardware from the device). */
 async function resolvePublicJwk(agentUrl: string, kid: string, meta: LocalKeyMeta): Promise<Jwk | null> {
-  if (meta.backend === 'software') {
-    const data = readKeychain(agentUrl)
-    const jwk = data?.keys[kid]
-    return jwk ? withFullySpecifiedAlg(toPublicJwk(jwk)) : null
-  }
   try {
+    if (meta.backend === 'software') {
+      const data = readKeychain(agentUrl)
+      const jwk = data?.keys[kid]
+      // An ML-DSA-65 key is stored seed-only and toPublicJwk rebuilds `pub`.
+      // On a Node.js without ML-DSA that throws, and `list` shows null rather
+      // than failing for every provider.
+      return jwk ? withFullySpecifiedAlg(toPublicJwk(jwk)) : null
+    }
     return withFullySpecifiedAlg(await getBackend(meta.backend).getPublicKey(meta.keyId))
   } catch {
     return null
@@ -132,7 +136,20 @@ async function cmdCreate(positional: string[], flags: Record<string, string | bo
     return fail(`Agent provider already exists: ${url} (delete it first to re-create)`)
   }
 
-  const { keystore, algorithm } = resolveKeystoreAlgorithm(flagStr(flags, 'keystore'), flagStr(flags, 'algorithm'))
+  const { keystore, algorithm, error: algError } = resolveKeystoreAlgorithm(
+    flagStr(flags, 'keystore'),
+    flagStr(flags, 'algorithm'),
+  )
+  if (algError) return fail(algError)
+  // Check the runtime before binding the person server, so an old Node.js
+  // fails here instead of after a network round trip.
+  if (algorithm === 'ML-DSA-65') {
+    try {
+      assertMlDsaSupported()
+    } catch (err) {
+      return fail((err as Error).message)
+    }
+  }
   const personServer = flagStr(flags, 'person-server') ?? DEFAULT_PERSON_SERVER
   const local = flagStr(flags, 'local')
 
@@ -156,8 +173,9 @@ async function cmdCreate(positional: string[], flags: Record<string, string | bo
   if (keystore === 'software') {
     // `Ed25519` selects the curve for key generation and is the fully-specified
     // `alg` (RFC 9864) the JWKs come back stamped with. `@aauth/local-keys`
-    // 2.0.0 no longer accepts the polymorphic `EdDSA` here.
-    const generated = await generateKey(algorithm === 'ES256' ? 'ES256' : 'Ed25519')
+    // 2.0.0 no longer accepts the polymorphic `EdDSA` here. `ML-DSA-65` gives
+    // an AKP key (RFC 9964); writeKeychain stores only its seed.
+    const generated = await generateKey(algorithm as 'Ed25519' | 'ES256' | 'ML-DSA-65')
     const pub = withFullySpecifiedAlg(generated.publicJwk) as Record<string, unknown>
     const privateJwk = withFullySpecifiedAlg(generated.privateJwk) as KeychainData['keys'][string]
     kid = pub.kid as string

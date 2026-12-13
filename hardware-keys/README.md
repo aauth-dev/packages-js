@@ -19,7 +19,7 @@ The right prebuilt binary for your platform is selected automatically. If no pre
 | Backend | Algorithm | Platform | Notes |
 |---------|-----------|----------|-------|
 | `yubikey-piv` | ES256, RS256 | macOS, Linux, Windows | Uses slot 9e (no PIN required) |
-| `secure-enclave` | ES256 | macOS (Apple Silicon) | Keys never leave the Secure Enclave |
+| `secure-enclave` | ES256, ML-DSA-65 | macOS (Apple Silicon) | Keys never leave the Secure Enclave. ML-DSA-65 needs macOS 26 |
 
 ## API
 
@@ -40,6 +40,16 @@ const result = signHash('yubikey-piv', '9e', hashBuffer)
 
 // List existing keys on a backend
 const keys = listKeys('secure-enclave')
+```
+
+## `se-helper` (macOS)
+
+The darwin packages also ship `se-helper`, a CLI that `@aauth/local-keys` calls for Secure Enclave keys. Each command prints one line of JSON and exits 0; on failure it prints `error: <message>` to stderr and exits 1. The source and the full command list are in [`local-keys/se-helper/main.swift`](../local-keys/se-helper/main.swift).
+
+```bash
+se-helper capabilities                          # {"ES256":true,"ML-DSA-65":true}
+se-helper generate <label> --alg ML-DSA-65      # {"algorithm","label","publicJwk":{"kty":"AKP","alg":"ML-DSA-65","pub"}}
+se-helper sign-message <label> < signing-input  # {"algorithm","signature","signatureLength"}
 ```
 
 For most uses, prefer the higher-level [`@aauth/local-keys`](../local-keys) API which handles backend discovery, key resolution against published JWKS, and graceful fallback between hardware and software keys.

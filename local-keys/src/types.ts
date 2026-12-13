@@ -10,8 +10,11 @@ export type KeyBackend = 'software' | 'yubikey-piv' | 'secure-enclave'
  * `Ed25519` replaces the polymorphic `EdDSA` used before AAuth -11 — see
  * `jwk-alg.ts`. Config files written by earlier versions still record `EdDSA`;
  * `normalizeAlgId` maps those on read.
+ *
+ * `ML-DSA-65` (AKP JWK, RFC 9964) is an opt-in agent provider key, software
+ * keystore only for now. Its agent tokens confirm an RS256 `cnf` key.
  */
-export type KeyAlgorithm = 'Ed25519' | 'ES256' | 'RS256'
+export type KeyAlgorithm = 'Ed25519' | 'ES256' | 'RS256' | 'ML-DSA-65'
 
 export interface BackendInfo {
   backend: KeyBackend
@@ -32,6 +35,14 @@ export interface KeyBackendDriver {
   discover(): BackendInfo | null
   generateKey(algorithm: KeyAlgorithm): Promise<KeyReference>
   signHash(keyId: string, hash: Buffer): Promise<{ signature: Buffer; algorithm: KeyAlgorithm }>
+  /**
+   * Sign a whole message, for algorithms that sign the message itself rather
+   * than a SHA-256 hash of it (ML-DSA: pure ML-DSA, empty context, as JOSE uses
+   * it). Optional. `signAgentToken` signs an ML-DSA agent token through this
+   * whenever the resolved key's backend implements it, and otherwise falls back
+   * to software signing with the keychain's private JWK.
+   */
+  signMessage?(keyId: string, message: Buffer): Promise<{ signature: Buffer; algorithm: KeyAlgorithm }>
   listKeys(): Promise<KeyReference[]>
   getPublicKey(keyId: string): Promise<JWK>
   /** Auto-derived device label for this backend */

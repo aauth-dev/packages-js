@@ -1,4 +1,5 @@
 import type { JWK } from 'jose'
+import { isMlDsaAlg, mlDsaPublicKeyBytes } from './ml-dsa.js'
 
 /**
  * Fully-specified JWS algorithm identifiers (RFC 9864) for the key types AAuth
@@ -34,12 +35,17 @@ export type FullySpecifiedAlg =
   | 'PS256'
   | 'PS384'
   | 'PS512'
+  | 'ML-DSA-44'
+  | 'ML-DSA-65'
+  | 'ML-DSA-87'
 
 /** Minimal shape needed to reason about a key's algorithm. */
 export interface AlgBearingJwk {
   kty?: string
   crv?: string
   alg?: string
+  /** AKP public key (RFC 9964), checked against the ML-DSA parameter set. */
+  pub?: string
 }
 
 /** `alg` values this profile forbids outright, whatever the key looks like. */
@@ -68,12 +74,41 @@ const EC_CURVE_ALG: Record<string, FullySpecifiedAlg> = {
 
 /**
  * The one fully-specified `alg` the key material implies, or `undefined` when
- * the material does not determine it (RSA leaves padding and hash open).
+ * the material does not determine it (RSA leaves padding and hash open; an AKP
+ * key's `alg` is a required member, RFC 9964, not something to derive).
  */
 export function deriveFullySpecifiedAlg(jwk: AlgBearingJwk): FullySpecifiedAlg | undefined {
   if (jwk.kty === 'OKP' && jwk.crv) return OKP_CURVE_ALG[jwk.crv]
   if (jwk.kty === 'EC' && jwk.crv) return EC_CURVE_ALG[jwk.crv]
   return undefined
+}
+
+/**
+ * AKP keys (RFC 9964): `alg` is required and names the parameter set, so it
+ * must be an ML-DSA identifier. AKP has no `crv`. When `pub` is present its
+ * length must match that parameter set.
+ */
+function assertAkpAlg(jwk: AlgBearingJwk, context: string): void {
+  if (!jwk.alg) {
+    throw new Error(`${context}: 'alg' is absent; an AKP key requires alg (RFC 9964)`)
+  }
+  if (!isMlDsaAlg(jwk.alg)) {
+    throw new Error(
+      `${context}: alg=${jwk.alg} is not valid for kty=AKP (expected ML-DSA-44, ML-DSA-65 or ML-DSA-87)`,
+    )
+  }
+  if (jwk.crv !== undefined) {
+    throw new Error(`${context}: kty=AKP has no crv, got crv=${jwk.crv}`)
+  }
+  if (typeof jwk.pub === 'string') {
+    const bytes = Buffer.from(jwk.pub, 'base64url').length
+    const expected = mlDsaPublicKeyBytes(jwk.alg)
+    if (bytes !== expected) {
+      throw new Error(
+        `${context}: pub is ${bytes} bytes; alg=${jwk.alg} has ${expected}-byte public keys`,
+      )
+    }
+  }
 }
 
 /**
@@ -96,6 +131,14 @@ export function assertFullySpecifiedAlg(jwk: AlgBearingJwk, context = 'JWK'): vo
         ? ` — use ${deriveFullySpecifiedAlg(jwk) ?? 'Ed25519'} instead`
         : ''
     throw new Error(`${context}: alg=${jwk.alg} MUST NOT be used${hint}`)
+  }
+
+  if (jwk.kty === 'AKP') {
+    assertAkpAlg(jwk, context)
+    return
+  }
+  if (isMlDsaAlg(jwk.alg)) {
+    throw new Error(`${context}: alg=${jwk.alg} disagrees with kty=${jwk.kty} (expected kty=AKP)`)
   }
 
   const derived = deriveFullySpecifiedAlg(jwk)
@@ -140,13 +183,19 @@ export function hasFullySpecifiedAlg(jwk: AlgBearingJwk): boolean {
  * substituted key and throws rather than being silently rewritten.
  *
  * When the material does not determine the algorithm (RSA), `fallbackAlg` is
- * used; without one, this throws rather than guessing.
+ * used; without one, this throws rather than guessing. An AKP key must carry
+ * its own ML-DSA `alg` (RFC 9964 makes it required); `fallbackAlg` is not used.
  */
 export function withFullySpecifiedAlg<T extends AlgBearingJwk>(
   jwk: T,
   fallbackAlg?: string,
   context = 'JWK',
 ): T {
+  if (jwk.kty === 'AKP') {
+    assertAkpAlg(jwk, context)
+    return { ...jwk }
+  }
+
   const derived = deriveFullySpecifiedAlg(jwk)
 
   if (derived) {

@@ -1,6 +1,6 @@
 {
   "name": "@aauth/bootstrap",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "description": "CLI for bootstrapping AAuth agent keys and configuration",
   "type": "module",
   "bin": {
@@ -33,6 +33,6 @@
     "node": ">=24"
   },
   "dependencies": {
-    "@aauth/local-keys": "^2.0.1"
+    "@aauth/local-keys": "^2.1.0"
   }
 }

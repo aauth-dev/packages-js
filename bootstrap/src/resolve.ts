@@ -35,18 +35,40 @@ export function withFullySpecifiedAlg(jwk: unknown): unknown {
   return { ...rec, alg: rec.crv === 'Ed448' ? 'Ed448' : 'Ed25519' }
 }
 
+/** Algorithms the software keystore generates. `ML-DSA-65` is opt-in. */
+export const SOFTWARE_ALGORITHMS = ['Ed25519', 'ES256', 'ML-DSA-65'] as const
+
 /**
  * Keystore + algorithm with defaults: software→Ed25519, any hardware keystore→ES256.
  *
  * `Ed25519` — not the polymorphic `EdDSA` — is `@aauth/local-keys` 2.0.0's
  * `KeyAlgorithm` for software keys, and it is what ends up in the JWK's `alg`.
+ *
+ * `ML-DSA-65` is accepted with the software keystore only: no hardware keystore
+ * here can generate ML-DSA keys yet. An algorithm the software keystore can't
+ * generate is an error rather than a silent Ed25519 key.
  */
 export function resolveKeystoreAlgorithm(
   keystoreFlag: string | undefined,
   algorithmFlag: string | undefined,
-): { keystore: KeyBackend; algorithm: KeyAlgorithm } {
+): { keystore: KeyBackend; algorithm: KeyAlgorithm; error?: string } {
   const keystore = (keystoreFlag ?? 'software') as KeyBackend
   const algorithm = (algorithmFlag ?? (keystore === 'software' ? 'Ed25519' : 'ES256')) as KeyAlgorithm
+  if (keystore === 'software' && !(SOFTWARE_ALGORITHMS as readonly string[]).includes(algorithm)) {
+    return {
+      keystore,
+      algorithm,
+      error: `--algorithm ${algorithm} is not supported by the software keystore (use ${SOFTWARE_ALGORITHMS.join(', ')})`,
+    }
+  }
+  if (keystore !== 'software' && algorithm === 'ML-DSA-65') {
+    return {
+      keystore,
+      algorithm,
+      error:
+        `--algorithm ML-DSA-65 needs --keystore software: hardware ML-DSA-65 keys (${keystore}) are not available yet`,
+    }
+  }
   return { keystore, algorithm }
 }
 

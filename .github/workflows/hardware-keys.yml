@@ -18,13 +18,25 @@ permissions:
   id-token: write
 
 jobs:
+  # se-helper's ML-DSA-65 keys use CryptoKit SecureEnclave.MLDSA65, which needs
+  # the macOS 26 SDK. Xcode 26.x is pinned rather than taking the image default:
+  # the macOS 27 command-line tools cannot link x86_64 Swift binaries.
+  # Xcode versions on macos-26: https://github.com/actions/runner-images/blob/main/images/macos/macos-26-arm64-Readme.md
   build-darwin-arm64:
-    runs-on: macos-14
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
         with:
           node-version: 24
+      - name: Select Xcode 26.6
+        run: sudo xcode-select -s /Applications/Xcode_26.6.app
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --show-sdk-version
+          swiftc --version
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -35,11 +47,17 @@ jobs:
         working-directory: hardware-keys
         run: napi build --platform --release --target aarch64-apple-darwin
       - name: Build se-helper
-        run: bash local-keys/se-helper/build.sh
+        run: SE_HELPER_ARCH=arm64 bash local-keys/se-helper/build.sh
+      - name: Check se-helper binary
+        run: |
+          file local-keys/bin/se-helper
+          vtool -show-build local-keys/bin/se-helper | grep 'minos 11.0'
       - name: List build output
         run: ls -la hardware-keys/*.node
       - name: Smoke test
         run: node -e "const m = require('./hardware-keys/hardware-keys.darwin-arm64.node'); console.log('discover:', JSON.stringify(m.discover()))"
+      - name: se-helper smoke test
+        run: node hardware-keys/scripts/se-helper-smoke.mjs local-keys/bin/se-helper --expect-ml-dsa true
       - name: Stage platform package
         run: |
           cp hardware-keys/hardware-keys.darwin-arm64.node hardware-keys/npm/darwin-arm64/index.darwin-arm64.node
@@ -50,13 +68,22 @@ jobs:
           path: hardware-keys/npm/darwin-arm64/
           if-no-files-found: error
 
+  # Cross-compiled on the arm64 runner; the smoke test runs it under Rosetta.
   build-darwin-x64:
-    runs-on: macos-14
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-node@v6
         with:
           node-version: 24
+      - name: Select Xcode 26.6
+        run: sudo xcode-select -s /Applications/Xcode_26.6.app
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --show-sdk-version
+          swiftc --version
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -67,12 +94,15 @@ jobs:
         working-directory: hardware-keys
         run: napi build --platform --release --target x86_64-apple-darwin
       - name: Build se-helper for x86_64
+        run: SE_HELPER_ARCH=x86_64 bash local-keys/se-helper/build.sh
+      - name: Check se-helper binary
         run: |
-          mkdir -p local-keys/bin
-          swiftc -O -target x86_64-apple-macos11 -o local-keys/bin/se-helper local-keys/se-helper/main.swift
-          codesign --force --sign - local-keys/bin/se-helper
+          file local-keys/bin/se-helper
+          vtool -show-build local-keys/bin/se-helper | grep 'minos 11.0'
       - name: List build output
         run: ls -la hardware-keys/*.node
+      - name: se-helper smoke test (Rosetta)
+        run: node hardware-keys/scripts/se-helper-smoke.mjs local-keys/bin/se-helper --expect-ml-dsa true
       - name: Stage platform package
         run: |
           cp hardware-keys/hardware-keys.darwin-x64.node hardware-keys/npm/darwin-x64/index.darwin-x64.node
@@ -82,6 +112,26 @@ jobs:
           name: hardware-keys-darwin-x64
           path: hardware-keys/npm/darwin-x64/
           if-no-files-found: error
+
+  # The darwin-arm64 se-helper built above, on macOS 15: the ES256 paths still
+  # run (deployment target macOS 11) and ML-DSA-65 reports unsupported.
+  test-darwin-arm64-macos-15:
+    needs: build-darwin-arm64
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          name: hardware-keys-darwin-arm64
+          path: built/darwin-arm64/
+      - name: se-helper smoke test (macOS 15)
+        run: |
+          sw_vers
+          chmod +x built/darwin-arm64/se-helper
+          node hardware-keys/scripts/se-helper-smoke.mjs built/darwin-arm64/se-helper --expect-ml-dsa false
 
   build-linux-x64-gnu:
     runs-on: ubuntu-latest
@@ -152,6 +202,7 @@ jobs:
     needs:
       - build-darwin-arm64
       - build-darwin-x64
+      - test-darwin-arm64-macos-15
       - build-linux-x64-gnu
       - build-win32-x64-msvc
     runs-on: ubuntu-latest

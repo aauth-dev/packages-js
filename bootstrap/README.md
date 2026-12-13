@@ -42,6 +42,8 @@ npx @aauth/bootstrap <command> [flags]
 
 `--help` (`-h`) and `--version` work as well. Run `npx @aauth/bootstrap list` to see which keystores and algorithms this machine supports.
 
+`--algorithm ML-DSA-65` (opt-in, software keystore only, Node.js 24.7.0 or later) creates an ML-DSA-65 agent provider key. Its public JWK is an AKP key (`kty`, `alg`, `pub`; RFC 9964), and each agent token confirms a new RS256 request-signing key. Resources and person servers that don't verify ML-DSA-65 reject the agent.
+
 > **Note:** `delete` removes software and Secure Enclave keys for real. A YubiKey PIV key can't be wiped programmatically yet — `delete` removes the binding and reports the slot to clear manually (`ykman piv keys delete 9e`).
 
 ## For AI Agents

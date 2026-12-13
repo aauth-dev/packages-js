@@ -35,7 +35,7 @@ describe('Agent Token with YubiKey PIV', () => {
       })
 
       expect(result.signingKey).toBeDefined()
-      expect(result.signingKey.kty).toBe('EC')
+      expect(result.signingKey).toMatchObject({ kty: 'RSA', alg: 'RS256' })
       expect(result.signatureKey.type).toBe('jwt')
 
       // Verify JWT with YubiKey public key
@@ -93,15 +93,11 @@ describe('Agent Token with Secure Enclave', () => {
 
   afterEach(async () => {
     if (seKeyId) {
-      try {
-        const { execSync } = await import('node:child_process')
-        const { join, dirname } = await import('node:path')
-        const { fileURLToPath } = await import('node:url')
-        const dir = dirname(fileURLToPath(import.meta.url))
-        const helper = join(dir, '..', '..', 'bin', 'se-helper')
-        execSync(`${helper} delete ${seKeyId}`)
-      } catch { /* ignore */ }
+      // Delete through the backend, so the same se-helper that created the
+      // key removes it (see backends.test.ts).
+      const keyId = seKeyId
       seKeyId = null
+      await getBackend('secure-enclave').deleteKey!(keyId)
     }
   })
 
@@ -126,7 +122,7 @@ describe('Agent Token with Secure Enclave', () => {
         lifetime: 7200,
       })
 
-      expect(result.signingKey.kty).toBe('EC')
+      expect(result.signingKey).toMatchObject({ kty: 'RSA', alg: 'RS256' })
 
       // Decode the JWT header to find the kid, then verify with SE public key
       const [headerB64] = result.signatureKey.jwt.split('.')

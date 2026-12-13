@@ -10,7 +10,7 @@ import type { ResolvedKey, KeyBackend, KeyAlgorithm } from './types.js'
  *
  * 1. Fetch {agentUrl}/.well-known/aauth-agent.json → jwks_uri → JWKS
  * 2. Discover all local keys (hardware + software)
- * 3. Match local thumbprints against JWKS, prefer hardware
+ * 3. Match local thumbprints against JWKS, prefer ML-DSA-65, then hardware
  * 4. Fall back to config-registered keys
  * 5. Fall back to OS keychain (backward compat)
  * 6. Fall back to any available hardware key (bootstrap)
@@ -26,7 +26,7 @@ export async function resolveKey(agentUrl: string): Promise<ResolvedKey> {
   // Step 2: Discover all local keys
   const localKeys = await discoverLocalKeys()
 
-  // Step 3: Match against JWKS — prefer hardware
+  // Step 3: Match against JWKS — prefer ML-DSA-65, then hardware
   if (jwksKeys.length > 0 && localKeys.length > 0) {
     const match = await matchJwksToLocal(jwksKeys, localKeys)
     if (match) return match
@@ -153,21 +153,37 @@ async function discoverLocalKeys(): Promise<LocalKey[]> {
 // === Matching ===
 
 /**
- * Match JWKS keys against local keys. Prefers hardware over software.
+ * Rank a published local key: ML-DSA-65 first, then hardware over software.
+ * An agent provider that publishes an ML-DSA-65 key next to an older key signs
+ * with the ML-DSA-65 one.
+ */
+function matchPreference(k: { algorithm: KeyAlgorithm; backend: KeyBackend }): number {
+  return (k.algorithm === 'ML-DSA-65' ? 2 : 0) + (k.backend !== 'software' ? 1 : 0)
+}
+
+/**
+ * Match JWKS keys against local keys. Prefers ML-DSA-65, then hardware over
+ * software; among equals, the first in JWKS order.
  *
- * Matching is by JWK thumbprint (RFC 7638), which covers only the key material —
- * `alg` is not an input. That is deliberate: an agent whose published
- * `jwks.json` still carries the pre-11 `alg: "EdDSA"` must still resolve to its
- * local key. The resolved algorithm is taken from the local key, never from the
- * remote document, so a stale published `alg` cannot reach a signature or a
- * `cnf.jwk`. Verifying a remote key's `alg` is the verifier's job — see
- * `assertFullySpecifiedAlg` in `jwk-alg.ts`.
+ * Matching is by JWK thumbprint (RFC 7638). For OKP, EC and RSA keys the
+ * thumbprint covers only the key material — `alg` is not an input. That is
+ * deliberate: an agent whose published `jwks.json` still carries the pre-11
+ * `alg: "EdDSA"` must still resolve to its local key. The resolved algorithm is
+ * taken from the local key, never from the remote document, so a stale
+ * published `alg` cannot reach a signature or a `cnf.jwk`. Verifying a remote
+ * key's `alg` is the verifier's job — see `assertFullySpecifiedAlg` in
+ * `jwk-alg.ts`.
+ *
+ * An AKP (ML-DSA) thumbprint covers `{alg, kty, pub}` (RFC 9964), so a local
+ * ML-DSA-65 key matches only a published AKP key with the same `pub` and
+ * `alg: "ML-DSA-65"`.
  */
 async function matchJwksToLocal(
   jwksKeys: JWK[],
   localKeys: LocalKey[],
 ): Promise<ResolvedKey | null> {
-  let softwareMatch: ResolvedKey | null = null
+  let best: ResolvedKey | null = null
+  let bestScore = -1
 
   for (const jwk of jwksKeys) {
     if (!jwk.kty) continue
@@ -175,20 +191,16 @@ async function matchJwksToLocal(
       const remoteThumbprint = await calculateJwkThumbprint(jwk, 'sha256')
       const match = localKeys.find((k) => k.thumbprint === remoteThumbprint)
       if (match) {
-        const resolved: ResolvedKey = {
-          backend: match.backend,
-          keyId: match.keyId,
-          kid: jwk.kid || match.kid,
-          algorithm: match.algorithm,
-          publicJwk: match.publicJwk,
-        }
-        // Hardware key — return immediately
-        if (match.backend !== 'software') {
-          return resolved
-        }
-        // Software key — remember it but keep looking for hardware
-        if (!softwareMatch) {
-          softwareMatch = resolved
+        const score = matchPreference(match)
+        if (score > bestScore) {
+          best = {
+            backend: match.backend,
+            keyId: match.keyId,
+            kid: jwk.kid || match.kid,
+            algorithm: match.algorithm,
+            publicJwk: match.publicJwk,
+          }
+          bestScore = score
         }
       }
     } catch {
@@ -196,7 +208,7 @@ async function matchJwksToLocal(
     }
   }
 
-  return softwareMatch
+  return best
 }
 
 /**

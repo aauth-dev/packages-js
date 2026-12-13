@@ -39,6 +39,13 @@ export {
   normalizeAlgId,
 } from './jwk-alg.js'
 export type { FullySpecifiedAlg, AlgBearingJwk } from './jwk-alg.js'
+export {
+  ML_DSA_MIN_NODE_VERSION,
+  mlDsaSupported,
+  assertMlDsaSupported,
+  isMlDsaAlg,
+} from './ml-dsa.js'
+export type { MlDsaAlg } from './ml-dsa.js'
 export { resolveKey, checkKeyAvailability } from './resolve-key.js'
 export { machineLabel, yubikeyLabel } from './device-label.js'
 export { KeyDeletionUnsupportedError } from './types.js'

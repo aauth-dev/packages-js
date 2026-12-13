@@ -33,6 +33,26 @@ describe('resolveKeystoreAlgorithm', () => {
   it('respects an explicit algorithm', () => {
     expect(resolveKeystoreAlgorithm('software', 'ES256')).toEqual({ keystore: 'software', algorithm: 'ES256' })
   })
+  it('accepts ML-DSA-65 with the software keystore (opt-in)', () => {
+    expect(resolveKeystoreAlgorithm(undefined, 'ML-DSA-65')).toEqual({ keystore: 'software', algorithm: 'ML-DSA-65' })
+    expect(resolveKeystoreAlgorithm('software', 'ML-DSA-65')).toEqual({ keystore: 'software', algorithm: 'ML-DSA-65' })
+  })
+  it('rejects ML-DSA-65 with a hardware keystore', () => {
+    for (const keystore of ['secure-enclave', 'yubikey-piv']) {
+      const r = resolveKeystoreAlgorithm(keystore, 'ML-DSA-65')
+      expect(r.error).toMatch(/needs --keystore software/)
+      expect(r.error).toMatch(/not available yet/)
+      expect(r.error).toContain(keystore)
+    }
+  })
+  it('rejects an algorithm the software keystore cannot generate instead of falling back to Ed25519', () => {
+    expect(resolveKeystoreAlgorithm('software', 'ml-dsa-65').error).toMatch(/Ed25519, ES256, ML-DSA-65/)
+    expect(resolveKeystoreAlgorithm(undefined, 'ML-DSA-44').error).toMatch(/not supported by the software keystore/)
+    expect(resolveKeystoreAlgorithm(undefined, '').error).toBeTruthy()
+  })
+  it('leaves hardware algorithms other than ML-DSA-65 to the keystore', () => {
+    expect(resolveKeystoreAlgorithm('secure-enclave', 'ES256')).toEqual({ keystore: 'secure-enclave', algorithm: 'ES256' })
+  })
 })
 
 describe('withFullySpecifiedAlg', () => {
