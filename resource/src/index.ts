@@ -81,6 +81,7 @@ export type {
   PersonTokenReference,
   PresentedTokenReference,
   PresentedToken,
+  ResourceTokenAccount,
   SignFn,
 } from './resource-token.js'
 

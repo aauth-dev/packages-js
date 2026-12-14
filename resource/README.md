@@ -186,6 +186,23 @@ await createResourceToken(
 )
 ```
 
+An **account authorization** token — the answer to `POST <authorization_endpoint> { account, scope? }`,
+asking the PS to let the agent act for one account at this resource — carries `account` and no
+`scope`, no R3 reference. `interactionCode` is optional on it: pass one when the resource's own
+interaction must run first (account not connected, scopes not held, re-auth needed). `account` is a
+string id or `{ id, label? }`; it is emitted as `{ id, label }` when a label is given, else as the
+plain string:
+
+```ts
+await createResourceToken(
+  { resource, audience, presentedToken, agentJkt, kid, account: { id: accountId, label: email }, interactionCode },
+  sign,
+)
+```
+
+When the account is not known yet (an opaque resource, no account named) the answer is the
+connection-only shape above: only `interaction_code`.
+
 `interactionCode` is emitted as the flat `interaction_code` claim; the PS composes
 `{interaction_endpoint}?code=…` from the resource's published metadata. The nested
 `interaction: { url, code }` claim of 2.x is gone (3.0.0).

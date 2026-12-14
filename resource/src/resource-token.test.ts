@@ -223,6 +223,98 @@ describe('createResourceToken', () => {
     })
   })
 
+  describe('account authorization token', () => {
+    it('carries account and no scope, no r3, no interaction_code when none is needed', async () => {
+      const { sign, captured } = capturingSign()
+      await createResourceToken(base({ scope: undefined, account: 'dick@example.com' }), sign)
+      const p = captured.payload!
+      expect(p.account).toBe('dick@example.com')
+      expect(p).not.toHaveProperty('scope')
+      expect(p).not.toHaveProperty('r3_uri')
+      expect(p).not.toHaveProperty('r3_s256')
+      expect(p).not.toHaveProperty('interaction_code')
+      expect(p.ps).toBe(PS)
+      expect(p.presented_jti).toBe('pt-3ab910')
+      expect(p.agent_jkt).toBe('NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs')
+      expect(p.mission_s256).toBe(MISSION_S256)
+    })
+
+    it('carries interaction_code when the resource interaction must run first', async () => {
+      const { sign, captured } = capturingSign()
+      await createResourceToken(
+        base({ scope: undefined, account: 'dick@example.com', interactionCode: 'A1B2-C3D4' }),
+        sign,
+      )
+      const p = captured.payload!
+      expect(p.account).toBe('dick@example.com')
+      expect(p.interaction_code).toBe('A1B2-C3D4')
+      expect(p).not.toHaveProperty('scope')
+    })
+
+    it('emits { id, label } when the account has a label', async () => {
+      const { sign, captured } = capturingSign()
+      await createResourceToken(
+        base({ scope: undefined, account: { id: '1234567', label: 'Acme portal' } }),
+        sign,
+      )
+      expect(captured.payload!.account).toEqual({ id: '1234567', label: 'Acme portal' })
+    })
+
+    it('emits the plain string id when the object form has no label', async () => {
+      const { sign, captured } = capturingSign()
+      await createResourceToken(base({ scope: undefined, account: { id: '1234567' } }), sign)
+      expect(captured.payload!.account).toBe('1234567')
+
+      const second = capturingSign()
+      await createResourceToken(base({ scope: undefined, account: { id: '1234567', label: '' } }), second.sign)
+      expect(second.captured.payload!.account).toBe('1234567')
+    })
+
+    it('rejects an R3 reference — R3 needs a scope', async () => {
+      const { sign } = capturingSign()
+      await expect(
+        createResourceToken(
+          base({
+            scope: undefined,
+            account: 'dick@example.com',
+            r3: { uri: 'https://resource.example/r3/abc', s256: 'aBcDeF' },
+          }),
+          sign,
+        ),
+      ).rejects.toMatchObject({ code: 'invalid_r3_reference' })
+    })
+
+    it('rejects an empty account', async () => {
+      const { sign } = capturingSign()
+      await expect(createResourceToken(base({ scope: undefined, account: '' }), sign))
+        .rejects.toMatchObject({ code: 'invalid_account' })
+      await expect(createResourceToken(base({ scope: undefined, account: { id: '' } }), sign))
+        .rejects.toMatchObject({ code: 'invalid_account' })
+      await expect(createResourceToken(base({ scope: undefined, account: { id: 'a', label: 7 } }), sign))
+        .rejects.toMatchObject({ code: 'invalid_account' })
+    })
+
+    it('still rejects an empty scope string next to an account', async () => {
+      const { sign } = capturingSign()
+      await expect(createResourceToken(base({ scope: '', account: 'dick@example.com' }), sign))
+        .rejects.toMatchObject({ code: 'invalid_scope' })
+    })
+
+    it('accepts the object form on a scoped token and a connection-only token', async () => {
+      const scoped = capturingSign()
+      await createResourceToken(base({ account: { id: 'u-1', label: 'dick' } }), scoped.sign)
+      expect(scoped.captured.payload!.account).toEqual({ id: 'u-1', label: 'dick' })
+      expect(scoped.captured.payload!.scope).toBe('notes.read notes.write')
+
+      const conn = capturingSign()
+      await createResourceToken(
+        base({ scope: undefined, connectionOnly: true, interactionCode: 'A1B2-C3D4', account: { id: 'u-1' } }),
+        conn.sign,
+      )
+      expect(conn.captured.payload!.account).toBe('u-1')
+    })
+  })
+
   it('rejects a half-specified R3 reference', async () => {
     const { sign } = capturingSign()
     await expect(
