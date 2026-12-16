@@ -512,6 +512,9 @@ export interface ResourceOptions {
   personServer: string
   /** Published in `/.well-known/aauth-resource.json`. */
   accessMode?: string
+  /** Published as `accept_signature_algs`. mockin signs ML-DSA-65 for a
+   *  resource that lists it, otherwise RS256. Unset publishes no list. */
+  acceptSignatureAlgs?: readonly string[]
   /** Which token kinds `/api` accepts. Defaults to `['auth']`. */
   accept?: readonly TokenKind[]
   mint?: MintBehaviour
@@ -543,6 +546,7 @@ export interface TestResource {
   mint: MintBehaviour
   accept: readonly TokenKind[]
   accessMode: string | undefined
+  acceptSignatureAlgs: readonly string[] | undefined
   /** True once the request reached the scope gate — the check that must NOT be
    *  reached when the wrong credential type is presented (item 5). */
   scopeGateReached: boolean
@@ -587,6 +591,7 @@ export async function startResource(options: ResourceOptions): Promise<TestResou
     mint: options.mint ?? {},
     accept: options.accept ?? (['agent', 'person', 'auth'] as const),
     accessMode: options.accessMode,
+    acceptSignatureAlgs: options.acceptSignatureAlgs,
     scopeGateReached: false,
     r3Served: [] as string[],
     lastProposal: undefined as
@@ -624,6 +629,9 @@ export async function startResource(options: ResourceOptions): Promise<TestResou
           name: 'e2e resource',
           jwks_uri: `${RESOURCE}/jwks.json`,
           ...(state.accessMode !== undefined ? { access_mode: state.accessMode } : {}),
+          ...(state.acceptSignatureAlgs !== undefined
+            ? { accept_signature_algs: state.acceptSignatureAlgs }
+            : {}),
         })
       }
       if (url.pathname === '/jwks.json') {
@@ -641,7 +649,8 @@ export async function startResource(options: ResourceOptions): Promise<TestResou
         },
         // Protocol -10: accept only fully-specified identifiers. `EdDSA` is
         // not in this set, at the HTTP-signature layer as well as the JWT one.
-        { supportedAlgorithms: ['Ed25519'] },
+        // mockin signs its R3 fetch RS256 or ML-DSA-65 (per recipient).
+        { supportedAlgorithms: ['Ed25519', 'RS256', 'ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87'] },
       )
 
       // ---------------------------------------------------------------------
@@ -947,6 +956,8 @@ export async function startResource(options: ResourceOptions): Promise<TestResou
     set accept(v) { state.accept = v },
     get accessMode() { return state.accessMode },
     set accessMode(v) { state.accessMode = v },
+    get acceptSignatureAlgs() { return state.acceptSignatureAlgs },
+    set acceptSignatureAlgs(v) { state.acceptSignatureAlgs = v },
     get scopeGateReached() { return state.scopeGateReached },
     set scopeGateReached(v) { state.scopeGateReached = v },
     stop: () => new Promise<void>(resolve => { (server as Server).close(() => resolve()) }),
