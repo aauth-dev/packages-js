@@ -773,7 +773,7 @@ describe('signature algorithms', () => {
       expect(refused!.status).toBe(401)
       expect(refused!.error).toBe('invalid_jwt')
       expect(refused!.detail).toMatch(/EdDSA/)
-      expect(refused!.detail).toMatch(/Ed25519 required/)
+      expect(refused!.detail).toMatch(/one of [^"]*\bEd25519\b[^"]* required/)
     } finally {
       await eddsaAgent.stop()
       mockin.trust(AGENT, agent.jwks)
@@ -791,7 +791,7 @@ describe('signature algorithms', () => {
     expect(refused.status).toBe(400)
     expect(refused.error).toBe('invalid_resource_token')
     expect(refused.detail).toMatch(/EdDSA/)
-    expect(refused.detail).toMatch(/Ed25519 required/)
+    expect(refused.detail).toMatch(/one of [^"]*\bEd25519\b[^"]* required/)
   }, 30_000)
 
   it('the resource rejects an EdDSA-signed token of every kind', async () => {

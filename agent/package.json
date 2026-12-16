@@ -1,6 +1,6 @@
 {
   "name": "@aauth/agent",
-  "version": "4.1.1",
+  "version": "4.1.2",
   "description": "Agent-side AAuth protocol library — HTTP Signatures, person tokens, token exchange, deferred polling",
   "type": "module",
   "exports": {
@@ -33,7 +33,7 @@
   },
   "dependencies": {
     "@aauth/protocol": "^2.0.0",
-    "@hellocoop/httpsig": "^2.4.0"
+    "@hellocoop/httpsig": "^2.8.0"
   },
   "devDependencies": {
     "@types/node": "^24.19.4",
