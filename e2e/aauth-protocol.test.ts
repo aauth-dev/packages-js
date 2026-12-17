@@ -136,6 +136,7 @@ beforeEach(async () => {
   resource.mint = {}
   resource.accept = ['agent', 'person', 'auth']
   resource.accessMode = undefined
+  resource.acceptSignatureAlgs = undefined
   resource.scopeGateReached = false
   resource.resetR3()
 })
@@ -227,6 +228,16 @@ async function psPost(
   })
 }
 
+/** Have the resource list `algs` as `accept_signature_algs`, both in its
+ *  published metadata and in the `trusted_servers` preload mockin reads (mockin
+ *  learns the resource's metadata from the preload, not by fetching it).
+ *  `undefined` restores the default: no list. */
+async function resourceAccepts(algs: readonly string[] | undefined): Promise<void> {
+  resource.acceptSignatureAlgs = algs
+  mockin.trust(RESOURCE, resource.jwks, algs ? { accept_signature_algs: algs } : undefined)
+  await mockin.reset()
+}
+
 async function walkTheChain(
   options: { missionS256?: string; tenant?: string } = {},
 ): Promise<Chain> {
@@ -251,7 +262,9 @@ describe('the three-party flow, end to end', () => {
     // --- Person token, from the PS's person_token_endpoint ---
     const personToken = await getPersonToken()
     const person = claimsOf(personToken)
-    expect(headerOf(personToken)).toMatchObject({ typ: TOKEN_TYP.person, alg: SIGNING_ALG })
+    // mockin signs per recipient: this resource publishes no
+    // `accept_signature_algs`, so its person token is RS256.
+    expect(headerOf(personToken)).toMatchObject({ typ: TOKEN_TYP.person, alg: 'RS256' })
     expect(person).toMatchObject({
       iss: PS,
       dwk: DWK.person,
@@ -297,7 +310,7 @@ describe('the three-party flow, end to end', () => {
     // --- Auth token, from the PS's auth_token_endpoint ---
     const authToken = await getAuthToken(resourceToken, personToken)
     const at = claimsOf(authToken)
-    expect(headerOf(authToken)).toMatchObject({ typ: TOKEN_TYP.auth, alg: SIGNING_ALG })
+    expect(headerOf(authToken)).toMatchObject({ typ: TOKEN_TYP.auth, alg: 'RS256' })
     expect(at).toMatchObject({
       iss: PS,
       dwk: DWK.person,
@@ -720,30 +733,64 @@ describe('planAccessMode', () => {
 })
 
 // ===========================================================================
-// 7. Ed25519 emitted, EdDSA rejected, on every token type at both ends
+// 7. Fully-specified algorithms emitted, EdDSA rejected, on every token type
 // ===========================================================================
 
 describe('signature algorithms', () => {
-  it('every token in the chain is emitted with the fully-specified Ed25519', async () => {
+  it('every token in the chain is emitted with a fully-specified alg', async () => {
     const chain = await walkTheChain()
-    for (const [name, jwt] of Object.entries({
-      'agent token': agent.agentToken,
-      'person token': chain.personToken,
-      'resource token': chain.resourceToken,
-      'auth token': chain.authToken,
-    })) {
-      expect(headerOf(jwt).alg, name).toBe('Ed25519')
+    // The agent and the resource sign with their Ed25519 test keys. mockin
+    // (the PS) signs per recipient: this resource publishes no
+    // `accept_signature_algs`, so the person and auth tokens are RS256.
+    for (const [name, jwt, alg] of [
+      ['agent token', agent.agentToken, 'Ed25519'],
+      ['person token', chain.personToken, 'RS256'],
+      ['resource token', chain.resourceToken, 'Ed25519'],
+      ['auth token', chain.authToken, 'RS256'],
+    ] as const) {
+      expect(headerOf(jwt).alg, name).toBe(alg)
       expect(headerOf(jwt).alg, name).not.toBe('EdDSA')
     }
   }, 30_000)
 
-  it('every published key carries alg: Ed25519', async () => {
+  it('the PS signs ML-DSA-65 for a resource whose accept_signature_algs lists it', async () => {
+    await resourceAccepts(['ML-DSA-65', 'RS256', 'Ed25519'])
+    try {
+      const chain = await walkTheChain()
+      for (const [name, jwt] of [
+        ['person token', chain.personToken],
+        ['auth token', chain.authToken],
+      ] as const) {
+        expect(headerOf(jwt).alg, name).toBe('ML-DSA-65')
+      }
+      // The resource's own token is unaffected: it signs with its own key.
+      expect(headerOf(chain.resourceToken).alg).toBe('Ed25519')
+    } finally {
+      await resourceAccepts(undefined)
+    }
+  }, 30_000)
+
+  it('the PS signs RS256 for a resource whose list omits ML-DSA-65', async () => {
+    await resourceAccepts(['RS256', 'Ed25519', 'ML-DSA-44'])
+    try {
+      const chain = await walkTheChain()
+      expect(headerOf(chain.personToken).alg).toBe('RS256')
+      expect(headerOf(chain.authToken).alg).toBe('RS256')
+    } finally {
+      await resourceAccepts(undefined)
+    }
+  }, 30_000)
+
+  it('every published key carries a fully-specified alg', async () => {
     // `jwks_uri` from the metadata document, not a guessed path.
     const psJwksUri = (await mockin.metadata()).jwks_uri as string
     const psJwks = await (await router.fetch(psJwksUri)).json() as { keys: Array<{ alg: string }> }
     const rsJwks = await (await router.fetch(`${RESOURCE}/jwks.json`)).json() as { keys: Array<{ alg: string }> }
     const agentJwks = await (await router.fetch(`${AGENT}/jwks.json`)).json() as { keys: Array<{ alg: string }> }
-    for (const jwks of [psJwks, rsJwks, agentJwks]) {
+    // The PS publishes one key per algorithm it can sign with.
+    expect(psJwks.keys.map(k => k.alg)).toEqual(expect.arrayContaining(['RS256', 'ML-DSA-65']))
+    for (const key of psJwks.keys) expect(['RS256', 'ML-DSA-65', 'Ed25519']).toContain(key.alg)
+    for (const jwks of [rsJwks, agentJwks]) {
       expect(jwks.keys.length).toBeGreaterThan(0)
       for (const key of jwks.keys) expect(key.alg).toBe('Ed25519')
     }
