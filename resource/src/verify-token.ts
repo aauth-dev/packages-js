@@ -371,7 +371,9 @@ export async function verifyToken(options: VerifyTokenOptions): Promise<Verified
   const sub = requireString(claims, 'sub', code)
 
   if (kind === 'person') {
-    requireString(claims, 'aud', code)
+    const aud = claims.aud
+    const oneAud = typeof aud === 'string' || (Array.isArray(aud) && aud.length === 1 && typeof aud[0] === 'string')
+    if (!oneAud) throw new AAuthTokenError(code, 'A person token names exactly one aud')
     requireString(claims, 'jti', code)
   }
   if (kind === 'auth') {
@@ -506,7 +508,7 @@ export async function verifyToken(options: VerifyTokenOptions): Promise<Verified
     const result: VerifiedPersonToken = {
       type: 'person',
       ...base,
-      aud: claims.aud as string,
+      aud: resource,
       sub,
       jti: claims.jti as string,
     }
