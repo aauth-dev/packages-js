@@ -45,3 +45,7 @@ export type {
   PersonTokenCacheOptions,
 } from './person-token.js'
 export type { AAuthFetchOptions } from './aauth-fetch.js'
+
+// The AAuth client: authorize-first, held tokens, account authorization,
+// per-call, budgets, connections (moved from @aauth/proxy, aauth-dev/proxy#40).
+export * from './client/index.js'
