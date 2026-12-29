@@ -167,7 +167,7 @@ export const FLAGS: FlagSpec[] = [
   { long: 'scope', kind: 'value', field: 'scope', metavar: '<scope>', group: 'Authorize',
     summary: 'Requested scopes', json: 'scope' },
   { long: 'account', kind: 'value', field: 'account', metavar: '<account>', group: 'Authorize',
-    summary: 'Upstream account at the resource to bind this authorization to (e.g. a Google email)', json: 'account' },
+    summary: 'Upstream account at the resource to bind this authorization to (e.g. a Google email); also on a plain fetch', json: 'account' },
 
   // Person-server hints (passed during consent)
   { long: 'login-hint', kind: 'value', field: 'loginHint', metavar: '<hint>', group: 'PersonServer',

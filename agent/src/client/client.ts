@@ -23,8 +23,8 @@
 // directly.
 //
 // Moved from @aauth/proxy 5.9.0 src/agent.ts (aauth-dev/proxy#40). Built
-// directly on @hellocoop/httpsig; the older createAAuthFetch in this package
-// is the 401-challenge-driven path and has no authorize-first.
+// directly on @hellocoop/httpsig. createAAuthFetch (../aauth-fetch.ts) is a
+// blocking fetch on top of it.
 
 import { fetch as signedFetch } from '@hellocoop/httpsig'
 import { planAccessMode } from './access-mode.js'
@@ -137,6 +137,18 @@ export interface AAuthClientConfig {
    * it the record is written once the response body has been read, unawaited.
    */
   waitUntil?: (p: Promise<unknown>) => void
+  /**
+   * Where the PS's metadata comes from. Defaults to fetching
+   * `{psUrl}/.well-known/aauth-person.json`, once per call. A host that keeps
+   * the document (createAAuthFetch's `personServerMetadata`) answers from it.
+   */
+  psMetadata?(psUrl: string): Promise<PSMetadata>
+  /**
+   * Stands in for @hellocoop/httpsig's `fetch` on every signed request the
+   * client makes — to the PS and to resources. A host wraps it to watch the
+   * exchange: createAAuthFetch renders its `onEvent` stream from it.
+   */
+  httpsigFetch?: typeof signedFetch
 }
 
 /**
@@ -170,6 +182,8 @@ export interface PlannedOperation {
   entryFor(opId: string): Record<string, string>
   /** The resource's operations, for a ScopePolicy. Without it a policy sees none. */
   operations?(): Promise<OperationSummary[]>
+  /** Aborts the operation's own requests (not the PS's). */
+  signal?: AbortSignal
 }
 
 export interface InvokeOptions {
@@ -189,6 +203,14 @@ export interface InvokeOptions {
    * still handles any challenge it draws.
    */
   authToken?: string
+  /**
+   * Hand back the operation's own response unread on `result.response` —
+   * status, headers and body stream intact — instead of reading it into
+   * `body`. For a host that is itself a fetch (createAAuthFetch). A result
+   * that is not the operation's response (the PS refused, the authorization
+   * endpoint refused, the loop gave up) carries no `response`.
+   */
+  raw?: boolean
 }
 
 export interface Interaction {
@@ -198,7 +220,7 @@ export interface Interaction {
 }
 
 export type InvokeResult =
-  | { kind: 'result'; status: number; body: unknown; budget?: BudgetStatus }
+  | { kind: 'result'; status: number; body: unknown; budget?: BudgetStatus; response?: Response }
   | { kind: 'interaction'; interaction: Interaction }
   /**
    * The PS is reaching the person by its own channels (`requirement=approval`)
@@ -235,6 +257,7 @@ interface SignedRequestInit {
   method?: string
   headers?: Record<string, string>
   body?: string
+  signal?: AbortSignal
 }
 
 // The AAuth HTTP Message Signatures profile's base covered components. httpsig
@@ -273,7 +296,7 @@ function signWith(cfg: AAuthClientConfig, cred: Credential, opts: { psOrAs?: boo
       authorization: cred.kind === 'session',
       psOrAs: opts.psOrAs,
     })
-    return callLogged(signedFetch, cfg, url)(url, {
+    return callLogged(cfg.httpsigFetch ?? signedFetch, cfg, url)(url, {
       ...init,
       headers,
       signingKey: cfg.agentPrivateJwk,
@@ -367,7 +390,8 @@ function withBudget(res: Response): { budget?: BudgetStatus } {
 // A terminal challenge response, annotated with the challenge's `reason` when
 // one was sent so the caller (ultimately the LLM) sees `budget-exhausted` /
 // `insufficient-budget` instead of a bare status.
-async function terminalChallenge(res: Response, req: ParsedRequirement): Promise<InvokeResult> {
+async function terminalChallenge(res: Response, req: ParsedRequirement, raw = false): Promise<InvokeResult> {
+  if (raw) return { kind: 'result', status: res.status, body: undefined, response: res, ...withBudget(res) }
   const body = await safeBody(res)
   return {
     kind: 'result',
@@ -461,7 +485,7 @@ export async function safeBody(res: Response): Promise<unknown> {
 
 // ── PS metadata ──
 
-interface PSMetadata {
+export interface PSMetadata {
   /** Renamed from `token_endpoint` in -11. */
   auth_token_endpoint: string
   /** New in -11, REQUIRED. */
@@ -470,7 +494,11 @@ interface PSMetadata {
   mission_endpoint?: string
 }
 
-async function psMetadata(psUrl: string): Promise<PSMetadata> {
+function psMetadata(cfg: AAuthClientConfig): Promise<PSMetadata> {
+  return cfg.psMetadata ? cfg.psMetadata(cfg.psUrl) : fetchPSMetadata(cfg.psUrl)
+}
+
+async function fetchPSMetadata(psUrl: string): Promise<PSMetadata> {
   return (await (
     await fetch(`${psUrl.replace(/\/$/, '')}/.well-known/aauth-person.json`)
   ).json()) as PSMetadata
@@ -1472,9 +1500,20 @@ export async function invokeOperation(
     method: plan.method,
     ...(plan.headers ? { headers: plan.headers } : {}),
     ...(plan.body !== undefined ? { body: plan.body } : {}),
+    ...(plan.signal ? { signal: plan.signal } : {}),
   }
 
   const missionS256 = opts.missionS256 ?? cfg.missionS256
+  const raw = opts.raw === true
+  // The operation's own response as the result: unread under `raw`, read into
+  // `body` otherwise.
+  const resultOf = async (res: Response, budget = false): Promise<InvokeResult> =>
+    raw
+      ? { kind: 'result', status: res.status, body: undefined, response: res, ...(budget ? withBudget(res) : {}) }
+      : { kind: 'result', status: res.status, body: await safeBody(res), ...(budget ? withBudget(res) : {}) }
+  // No `ps` claim: no person server to obtain a person token or exchange a
+  // resource token at, so a challenge for either is the answer.
+  const hasPS = agentTokenPs(cfg.agentToken) !== undefined
 
   // Three-way access_mode plan against the mode that applies to THIS operation:
   // its own annotation when it carries one, the resource-wide access_mode
@@ -1494,7 +1533,7 @@ export async function invokeOperation(
 
   let ps: PSMetadata | undefined
   const needPS = async (): Promise<PSMetadata> => {
-    ps ??= await psMetadata(cfg.psUrl)
+    ps ??= await psMetadata(cfg)
     return ps
   }
 
@@ -1631,7 +1670,7 @@ export async function invokeOperation(
     if (presentedHeld) await noteUse(cfg, tokenKeyOf(presentedHeld), presentedHeld, res)
 
     const req = parseRequirement(res.headers.get('aauth-requirement'))
-    if (!req) return { kind: 'result', status: res.status, body: await safeBody(res), ...withBudget(res) }
+    if (!req) return resultOf(res, true)
 
     // At an account-authorization resource an auth-token challenge is one of
     // three things, told apart by the resource token: a per-call proposal (it
@@ -1650,21 +1689,20 @@ export async function invokeOperation(
       // Same requirement, same credential kind, second time — e.g. the budget of
       // the auth token we just re-acquired is exhausted again. Stop and surface
       // the challenge (with its reason) rather than spin.
-      return terminalChallenge(res, req)
+      return terminalChallenge(res, req, raw)
     }
     satisfied.add(marker)
 
     switch (req.requirement) {
       case 'agent-token': {
         // The resource wants the agent's own identity token specifically.
-        if (cred.kind === 'agent') {
-          return { kind: 'result', status: res.status, body: await safeBody(res) }
-        }
+        if (cred.kind === 'agent') return resultOf(res)
         cred = { kind: 'agent' }
         continue
       }
 
       case 'person-token': {
+        if (!hasPS) return terminalChallenge(res, req, raw)
         // The resource will not take the token presented. A held auth token it
         // refuses this way is dead to it (expired, revoked); a person token it
         // refuses is replaced rather than presented again.
@@ -1697,8 +1735,8 @@ export async function invokeOperation(
         // resource token carrying only the `r3_uri`/`r3_s256` reference. The
         // agent exchanges it and retries the identical call (R3 -02 §Per-Call
         // Proposals).
-        if (!req.resourceToken) {
-          return terminalChallenge(res, req)
+        if (!req.resourceToken || !hasPS) {
+          return terminalChallenge(res, req, raw)
         }
         // The credential that drew the challenge is what the resource copied
         // out of; the PS checks the exchange against it.
@@ -1745,15 +1783,14 @@ export async function invokeOperation(
         // is no relay to the PS (ONBOARDING-PLAN-2.md Q5): the PS drives only
         // the interactions it is told about inside a resource token.
         const interaction = interactionFrom(res, l1.interaction_endpoint)
-        if (!interaction) {
-          return { kind: 'result', status: res.status, body: await safeBody(res) }
-        }
+        if (!interaction) return resultOf(res)
         return { kind: 'interaction', interaction }
       }
 
       default:
         // A requirement value this build does not know. The agent MUST NOT
         // treat the response as satisfiable; surface it verbatim.
+        if (raw) return resultOf(res)
         return {
           kind: 'result',
           status: res.status,
@@ -1905,7 +1942,7 @@ export type ConnectOutcome =
  */
 export async function connectAtResource(cfg: AAuthClientConfig, l1: AAuthResource, args: ConnectArgs = {}): Promise<ConnectOutcome> {
   if (!l1.connection) return { kind: 'ready', reason: 'no_connection_needed' }
-  const ps = await psMetadata(cfg.psUrl)
+  const ps = await psMetadata(cfg)
   const pt = await obtainPersonToken(cfg, ps, l1.issuer, cfg.missionS256)
   if (pt.kind === 'interaction') return { kind: 'interaction', interaction: pt.interaction }
   if (pt.kind === 'pending') return { kind: 'still_pending', pollUrl: pt.pollUrl }
@@ -2051,7 +2088,7 @@ export async function pollConnection(
     stop || signal ? (r) => signal?.aborted === true || (stop && advertisesInteraction(r, opts.except)) : undefined,
   )
   if (res.status === 202) {
-    const advertised = interactionFrom(res, prior?.url ?? (await psMetadata(cfg.psUrl).catch(() => undefined))?.interaction_endpoint, pollUrl)
+    const advertised = interactionFrom(res, prior?.url ?? (await psMetadata(cfg).catch(() => undefined))?.interaction_endpoint, pollUrl)
     const interaction = advertised ?? prior
     return {
       kind: 'still_pending',
@@ -2130,7 +2167,7 @@ export async function adoptSettled(
  */
 export async function listConnections(cfg: AAuthClientConfig, l1: AAuthResource): Promise<{ kind: 'rows'; rows: ConnectionRow[] } | { kind: 'error'; status: number; body: unknown }> {
   if (!l1.connection) return { kind: 'rows', rows: [] }
-  const ps = await psMetadata(cfg.psUrl)
+  const ps = await psMetadata(cfg)
   const pt = await obtainPersonToken(cfg, ps, l1.issuer, cfg.missionS256)
   if (pt.kind !== 'token') return { kind: 'error', status: pt.kind === 'result' ? pt.status : 202, body: pt.kind === 'result' ? pt.body : { error: 'person_token_interaction' } }
   const listed = await listAccountsWith(cfg, l1, pt.personToken)
@@ -2155,7 +2192,7 @@ export interface DisconnectRow {
 export async function disconnectAll(cfg: AAuthClientConfig, l1: AAuthResource): Promise<DisconnectRow[]> {
   const connection = l1.connection
   if (!connection) return []
-  const ps = await psMetadata(cfg.psUrl)
+  const ps = await psMetadata(cfg)
   const pt = await obtainPersonToken(cfg, ps, l1.issuer, cfg.missionS256)
   if (pt.kind !== 'token') {
     return (l1.connections ?? []).map((r) => ({ account: r.account, status: 0, detail: 'no person token' }))

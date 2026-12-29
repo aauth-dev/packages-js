@@ -1,605 +1,561 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+// createAAuthFetch on the AAuth client: a resource, a PS and their
+// well-knowns stand behind a mocked @hellocoop/httpsig and a stubbed global
+// fetch, and each test reads back what the agent sent.
 
-const { mockHttpSigFetch } = vi.hoisted(() => ({
-  mockHttpSigFetch: vi.fn(),
-}))
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import type { AAuthEvent, KeyMaterial } from './types.js'
 
-vi.mock('@hellocoop/httpsig', () => ({
-  fetch: mockHttpSigFetch,
-  DEFAULT_COMPONENTS_GET: ['@method', '@authority', '@path', 'signature-key'],
-  DEFAULT_COMPONENTS_BODY: ['@method', '@authority', '@path', 'content-type', 'signature-key'],
-}))
+const { httpsig } = vi.hoisted(() => ({ httpsig: vi.fn() }))
+vi.mock('@hellocoop/httpsig', () => ({ fetch: httpsig }))
 
-const { mockExchangeToken } = vi.hoisted(() => ({
-  mockExchangeToken: vi.fn(),
-}))
+const { createAAuthFetch, AAuthFetchError, routeOpenAPI } = await import('./aauth-fetch.js')
 
-vi.mock('./token-exchange.js', () => ({
-  exchangeToken: mockExchangeToken,
-}))
+interface Call {
+  url: string
+  method: string
+  headers: Record<string, string>
+  body?: string
+  typ?: string
+  jwt?: string
+}
 
-// The person-token client is stubbed here; its own suite covers minting,
-// deferred interaction, and (resource, mission_s256) cache keying.
-const { mockPersonTokenGet, mockCreatePersonTokenCache } = vi.hoisted(() => {
-  const mockPersonTokenGet = vi.fn()
-  return {
-    mockPersonTokenGet,
-    mockCreatePersonTokenCache: vi.fn((_options: Record<string, unknown>) => ({
-      get: mockPersonTokenGet,
-      peek: vi.fn(),
-      set: vi.fn(),
-      delete: vi.fn(),
-      clear: vi.fn(),
-      size: 0,
-    })),
-  }
+const b64 = (o: unknown) => Buffer.from(JSON.stringify(o)).toString('base64url')
+const now = () => Math.floor(Date.now() / 1000)
+let serial = 0
+function jwt(typ: string, claims: Record<string, unknown> = {}): string {
+  serial++
+  return `${b64({ alg: 'EdDSA', typ })}.${b64({ jti: `j${serial}`, iat: now(), exp: now() + 3600, ...claims })}.sig`
+}
+const typOf = (token: string) => JSON.parse(Buffer.from(token.split('.')[0], 'base64url').toString()).typ as string
+const claimsOf = (token: string) => JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString()) as Record<string, unknown>
+
+function json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } })
+}
+
+const RES = 'https://res.example'
+const PS = 'https://ps.example'
+const PS_META = {
+  issuer: PS,
+  auth_token_endpoint: `${PS}/token`,
+  person_token_endpoint: `${PS}/person`,
+  interaction_endpoint: `${PS}/interact`,
+}
+const SIGNING_KEY = { kty: 'OKP', crv: 'Ed25519', x: 'AAAA', d: 'BBBB' } as JsonWebKey
+const AGENT = jwt('aa-agent+jwt', { iss: 'https://agent.example', sub: 'aauth:a@agent.example', ps: PS })
+const AGENT_NO_PS = jwt('aa-agent+jwt', { iss: 'https://agent.example', sub: 'aauth:a@agent.example' })
+const keyMaterial = (token = AGENT): KeyMaterial => ({ signingKey: SIGNING_KEY, signatureKey: { type: 'jwt', jwt: token } })
+
+let calls: Call[]
+let handle: (c: Call) => Response | Promise<Response>
+let wellKnown: Record<string, unknown>
+let unsigned: string[]
+
+beforeEach(() => {
+  calls = []
+  unsigned = []
+  wellKnown = { [`${PS}/.well-known/aauth-person.json`]: PS_META }
+  httpsig.mockReset()
+  httpsig.mockImplementation(async (url: string | URL, opts: Record<string, unknown>) => {
+    const token = (opts.signatureKey as { jwt?: string } | undefined)?.jwt
+    const c: Call = {
+      url: String(url),
+      method: String(opts.method ?? 'GET').toUpperCase(),
+      headers: { ...(opts.headers as Record<string, string> | undefined) },
+      ...(typeof opts.body === 'string' ? { body: opts.body } : {}),
+      ...(token ? { jwt: token, typ: typOf(token) } : {}),
+    }
+    calls.push(c)
+    const response = await handle(c)
+    if (opts.returnSent) {
+      return { response, sent: { method: c.method, url: c.url, headers: new Headers({ ...c.headers, signature: 'sig=:x:' }), body: c.body } }
+    }
+    return response
+  })
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string | URL) => {
+      const u = String(url)
+      unsigned.push(u)
+      return u in wellKnown ? json(200, wellKnown[u]) : new Response('not found', { status: 404 })
+    }),
+  )
 })
 
-vi.mock('./person-token.js', () => ({
-  createPersonTokenCache: mockCreatePersonTokenCache,
-}))
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
 
-const { mockPollDeferred } = vi.hoisted(() => ({
-  mockPollDeferred: vi.fn(),
-}))
+const resourceCalls = () => calls.filter((c) => c.url.startsWith(RES))
+const psCalls = () => calls.filter((c) => c.url.startsWith(PS))
+const bodyOf = (c: Call) => JSON.parse(c.body ?? '{}') as Record<string, unknown>
 
-vi.mock('./deferred.js', () => ({
-  pollDeferred: mockPollDeferred,
-}))
-
-import { createAAuthFetch } from './aauth-fetch.js'
-import type { KeyMaterial } from './types.js'
-
-const MISSION = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk'
-
-/** The options object of the most recent httpsig fetch call. */
-const lastCall = (): Record<string, any> =>
-  mockHttpSigFetch.mock.calls[mockHttpSigFetch.mock.calls.length - 1][1]
+/**
+ * A resource that wants an auth token, issued through the 401s (no
+ * authorization endpoint), and a PS with consent on file.
+ */
+function threeParty(): { personTokens: string[]; authTokens: string[] } {
+  const personTokens: string[] = []
+  const authTokens: string[] = []
+  handle = (c) => {
+    if (c.url === `${PS}/person`) {
+      const pt = jwt('aa-person+jwt', { aud: RES })
+      personTokens.push(pt)
+      return json(200, { person_token: pt, expires_in: 3600 })
+    }
+    if (c.url === `${PS}/token`) {
+      const at = jwt('aa-auth+jwt', { aud: RES, sub: 'person-1' })
+      authTokens.push(at)
+      return json(200, { auth_token: at, expires_in: 3600 })
+    }
+    if (c.typ === 'aa-auth+jwt' && authTokens.includes(c.jwt!)) return json(200, { hello: 'person-1' }, { 'x-resource': 'yes' })
+    if (c.typ === 'aa-person+jwt') {
+      const rt = jwt('aa-resource+jwt', { aud: PS, presented_jti: claimsOf(c.jwt!).jti })
+      return json(401, { error: 'auth_required' }, { 'aauth-requirement': `requirement=auth-token; resource-token="${rt}"` })
+    }
+    return json(401, { error: 'person_required' }, { 'aauth-requirement': 'requirement=person-token' })
+  }
+  return { personTokens, authTokens }
+}
 
 describe('createAAuthFetch', () => {
-  const fakeKeyMaterial: KeyMaterial = {
-    signingKey: { kty: 'OKP', crv: 'Ed25519', x: 'testkey' },
-    signatureKey: { type: 'jwt', jwt: 'eyJ.agent.token' },
-  }
-  const getKeyMaterial = vi.fn().mockResolvedValue(fakeKeyMaterial)
-
-  beforeEach(() => {
-    vi.clearAllMocks()
+  it('returns a 200 to the agent token as-is, headers and all', async () => {
+    handle = () => json(200, { ok: true }, { 'x-resource': 'yes' })
+    const fetch = createAAuthFetch({ getKeyMaterial: async () => keyMaterial() })
+    const res = await fetch(`${RES}/data?x=1`)
+    expect(res.status).toBe(200)
+    expect(res.headers.get('x-resource')).toBe('yes')
+    expect(await res.json()).toEqual({ ok: true })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toMatchObject({ url: `${RES}/data?x=1`, method: 'GET', typ: 'aa-agent+jwt' })
   })
 
-  it('returns 200 directly without challenge', async () => {
-    const okResponse = new Response('ok', { status: 200 })
-    mockHttpSigFetch.mockResolvedValueOnce(okResponse)
-
-    const fetch = createAAuthFetch({ getKeyMaterial })
-    const result = await fetch('https://resource.example/api')
-
-    expect(result).toBe(okResponse)
-    expect(mockHttpSigFetch).toHaveBeenCalledOnce()
+  it('returns a 401 without AAuth-Requirement as-is', async () => {
+    handle = () => json(401, { error: 'nope' })
+    const fetch = createAAuthFetch({ getKeyMaterial: async () => keyMaterial(), personServerUrl: PS })
+    const res = await fetch(`${RES}/data`)
+    expect(res.status).toBe(401)
+    expect(await res.json()).toEqual({ error: 'nope' })
+    expect(psCalls()).toHaveLength(0)
   })
 
-  it('handles 401 AAuth-Requirement challenge → token exchange → retry', async () => {
-    // -11: the resource challenges for a person token first, and only a
-    // request carrying one draws the auth-token challenge — the resource token
-    // names what the agent presented.
-    mockHttpSigFetch.mockResolvedValueOnce(new Response('', {
-      status: 401,
-      headers: { 'aauth-requirement': 'requirement=person-token' },
-    }))
-    mockPersonTokenGet.mockResolvedValueOnce('eyJ.person.token')
-    // Person-token request → 401 with AAuth-Requirement challenge
-    const challengeResponse = new Response('unauthorized', {
-      status: 401,
-      headers: {
-        'aauth-requirement': 'requirement=auth-token; resource-token="rt123"',
-      },
-    })
-    mockHttpSigFetch.mockResolvedValueOnce(challengeResponse)
-
-    // Token exchange returns auth token
-    mockExchangeToken.mockResolvedValueOnce({
-      authToken: 'eyJ.auth.token',
-      expiresIn: 3600,
-    })
-
-    // Retry with auth token → 200
-    const okResponse = new Response('{"data":"secret"}', { status: 200 })
-    mockHttpSigFetch.mockResolvedValueOnce(okResponse)
-
+  it('person-token, then auth-token: obtains both from the PS and retries with each', async () => {
+    const { personTokens, authTokens } = threeParty()
+    const onPersonToken = vi.fn()
     const onAuthToken = vi.fn()
+    const fetch = createAAuthFetch({ getKeyMaterial: async () => keyMaterial(), personServerUrl: PS, onPersonToken, onAuthToken })
+    const res = await fetch(`${RES}/me`)
+    expect(res.status).toBe(200)
+    expect(await res.json()).toEqual({ hello: 'person-1' })
+    expect(resourceCalls().map((c) => c.typ)).toEqual(['aa-agent+jwt', 'aa-person+jwt', 'aa-auth+jwt'])
+    const [personReq, exchange] = psCalls()
+    expect(bodyOf(personReq)).toMatchObject({ resource: RES, capabilities: ['interaction'] })
+    // AAuth -11 §PS Token Endpoint: the token the resource token was issued against.
+    expect(bodyOf(exchange)).toMatchObject({ presented_token: personTokens[0] })
+    expect(onPersonToken).toHaveBeenCalledWith(personTokens[0], RES)
+    expect(onAuthToken).toHaveBeenCalledWith(authTokens[0], expect.any(Number))
+    expect(onAuthToken.mock.calls[0][1]).toBeGreaterThan(3500)
+  })
+
+  it('opens the next call with the auth token it holds: one request, no PS', async () => {
+    const { authTokens } = threeParty()
+    const fetch = createAAuthFetch({ getKeyMaterial: async () => keyMaterial(), personServerUrl: PS })
+    await fetch(`${RES}/me`)
+    calls = []
+    const res = await fetch(`${RES}/me/again`)
+    expect(res.status).toBe(200)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toMatchObject({ typ: 'aa-auth+jwt', jwt: authTokens[0] })
+  })
+
+  it('drops the held tokens when the agent key changes', async () => {
+    const { personTokens, authTokens } = threeParty()
+    let km = keyMaterial()
+    const fetch = createAAuthFetch({ getKeyMaterial: async () => km, personServerUrl: PS })
+    await fetch(`${RES}/me`)
+    km = { signingKey: { ...SIGNING_KEY, x: 'CCCC' }, signatureKey: { type: 'jwt', jwt: jwt('aa-agent+jwt', { ps: PS }) } }
+    calls = []
+    const res = await fetch(`${RES}/me`)
+    expect(res.status).toBe(200)
+    // Both tokens are bound to the old key: neither is presented again.
+    expect(personTokens).toHaveLength(2)
+    expect(authTokens).toHaveLength(2)
+    expect(resourceCalls().map((c) => c.jwt)).not.toContain(personTokens[0])
+    expect(resourceCalls().map((c) => c.jwt)).not.toContain(authTokens[0])
+  })
+
+  it('defaults the person server to the agent token ps claim', async () => {
+    threeParty()
+    const fetch = createAAuthFetch({ getKeyMaterial: async () => keyMaterial() })
+    const res = await fetch(`${RES}/me`)
+    expect(res.status).toBe(200)
+    expect(psCalls()).toHaveLength(2)
+  })
+
+  it('returns the 401 as-is when the agent token names no person server', async () => {
+    threeParty()
+    const fetch = createAAuthFetch({ getKeyMaterial: async () => keyMaterial(AGENT_NO_PS) })
+    const res = await fetch(`${RES}/me`)
+    expect(res.status).toBe(401)
+    expect(res.headers.get('aauth-requirement')).toBe('requirement=person-token')
+    expect(psCalls()).toHaveLength(0)
+  })
+
+  it('forwards the hints and capabilities to the PS, and capabilities to the resource', async () => {
+    threeParty()
     const fetch = createAAuthFetch({
-      getKeyMaterial,
-      personServerUrl: 'https://auth.example',
-      justification: 'read files',
-      missionS256: MISSION,
-      onAuthToken,
+      getKeyMaterial: async () => keyMaterial(),
+      personServerUrl: PS,
+      loginHint: 'me@example.com',
+      tenant: 'acme',
+      domainHint: 'acme.example',
+      justification: 'Because',
+      prompt: 'consent',
+      capabilities: ['interaction'],
+      missionS256: 'm-s256',
     })
-    const result = await fetch('https://resource.example/api', { method: 'GET' })
-
-    expect(result).toBe(okResponse)
-
-    // Verify exchangeToken was called
-    expect(mockExchangeToken).toHaveBeenCalledOnce()
-    expect(mockExchangeToken).toHaveBeenCalledWith(expect.objectContaining({
-      authServerUrl: 'https://auth.example',
-      resourceToken: 'rt123',
-      // the token the agent presented to the resource, named by presented_jti
-      presentedToken: 'eyJ.person.token',
-      justification: 'read files',
-    }))
-
-    // Verify retry used the auth token in signatureKey
-    expect(mockHttpSigFetch).toHaveBeenCalledTimes(3)
-    const retryCall = mockHttpSigFetch.mock.calls[2]
-    expect(retryCall[1].signatureKey).toEqual({ type: 'jwt', jwt: 'eyJ.auth.token' })
-
-    // The minted auth token is surfaced for reuse (fetch --with-token / export).
-    expect(onAuthToken).toHaveBeenCalledWith('eyJ.auth.token', 3600)
+    await fetch(`${RES}/me`)
+    const [personReq, exchange] = psCalls()
+    expect(bodyOf(personReq)).toMatchObject({
+      resource: RES,
+      mission_s256: 'm-s256',
+      login_hint: 'me@example.com',
+      tenant: 'acme',
+      domain_hint: 'acme.example',
+      justification: 'Because',
+      prompt: 'consent',
+      capabilities: ['interaction'],
+    })
+    expect(bodyOf(exchange)).toMatchObject({ login_hint: 'me@example.com', tenant: 'acme', capabilities: ['interaction'] })
+    expect(resourceCalls()[0].headers['aauth-capabilities']).toBe('interaction')
   })
 
-  it('returns 401 without AAuth-Requirement header as-is', async () => {
-    const response = new Response('unauthorized', { status: 401 })
-    mockHttpSigFetch.mockResolvedValueOnce(response)
-
-    const fetch = createAAuthFetch({ getKeyMaterial })
-    const result = await fetch('https://resource.example/api')
-
-    expect(result).toBe(response)
-    expect(mockExchangeToken).not.toHaveBeenCalled()
+  it('capabilities [] tells the PS the agent cannot show a URL', async () => {
+    threeParty()
+    const fetch = createAAuthFetch({ getKeyMaterial: async () => keyMaterial(), personServerUrl: PS, capabilities: [] })
+    await fetch(`${RES}/me`)
+    expect(bodyOf(psCalls()[0]).capabilities).toEqual([])
+    expect(resourceCalls()[0].headers['aauth-capabilities']).toBeUndefined()
   })
 
-  it('handles 202 resource interaction with polling', async () => {
-    // Request → 202 with Location and interaction
-    const pendingResponse = new Response(null, {
-      status: 202,
-      headers: {
-        Location: 'https://resource.example/pending/xyz',
-        'aauth-requirement': 'requirement=interaction; url="https://resource.example/interact"; code="CODE1234"',
-      },
-    })
-    mockHttpSigFetch.mockResolvedValueOnce(pendingResponse)
-
-    // pollDeferred returns terminal 200
-    const terminalResponse = new Response('{"result":"done"}', { status: 200 })
-    mockPollDeferred.mockResolvedValueOnce({ response: terminalResponse })
-
+  it('surfaces a PS interaction, polls the pending, and presents the auth token it settled with', async () => {
+    const settled = jwt('aa-auth+jwt', { aud: RES })
+    let polls = 0
+    handle = (c) => {
+      if (c.url === `${PS}/person`) return json(200, { person_token: jwt('aa-person+jwt'), expires_in: 3600 })
+      if (c.url === `${PS}/token`) {
+        return json(202, { status: 'pending' }, { location: `${PS}/pending/1`, 'aauth-requirement': 'requirement=interaction; code="ABCD"' })
+      }
+      if (c.url === `${PS}/pending/1`) {
+        polls++
+        return polls < 2 ? json(202, { status: 'pending' }) : json(200, { auth_token: settled, expires_in: 3600 })
+      }
+      if (c.jwt === settled) return json(200, { ok: true })
+      if (c.typ === 'aa-person+jwt') {
+        return json(401, {}, { 'aauth-requirement': `requirement=auth-token; resource-token="${jwt('aa-resource+jwt')}"` })
+      }
+      return json(401, {}, { 'aauth-requirement': 'requirement=person-token' })
+    }
     const onInteraction = vi.fn()
-    const fetch = createAAuthFetch({ getKeyMaterial, onInteraction })
-    const result = await fetch('https://resource.example/api')
-
-    expect(result).toBe(terminalResponse)
-    expect(mockPollDeferred).toHaveBeenCalledOnce()
-    expect(mockPollDeferred).toHaveBeenCalledWith(expect.objectContaining({
-      locationUrl: 'https://resource.example/pending/xyz',
-      interactionUrl: 'https://resource.example/interact',
-      interactionCode: 'CODE1234',
-    }))
+    const onAuthToken = vi.fn()
+    const fetch = createAAuthFetch({ getKeyMaterial: async () => keyMaterial(), personServerUrl: PS, onInteraction, onAuthToken })
+    const res = await fetch(`${RES}/me`)
+    expect(res.status).toBe(200)
+    expect(onInteraction).toHaveBeenCalledWith(`${PS}/interact`, 'ABCD')
+    expect(onAuthToken).toHaveBeenCalledWith(settled, expect.any(Number))
+    // The settled token is presented: the PS is not asked again.
+    expect(psCalls().filter((c) => c.url === `${PS}/token`)).toHaveLength(1)
+    expect(resourceCalls().at(-1)).toMatchObject({ jwt: settled })
   })
 
-  it('caches auth token and reuses on second request', async () => {
-    // -11: the resource challenges for a person token first, and only a
-    // request carrying one draws the auth-token challenge — the resource token
-    // names what the agent presented.
-    mockHttpSigFetch.mockResolvedValueOnce(new Response('', {
-      status: 401,
-      headers: { 'aauth-requirement': 'requirement=person-token' },
-    }))
-    mockPersonTokenGet.mockResolvedValueOnce('eyJ.person.token')
-    // First request: 401 challenge → exchange → retry → 200
-    mockHttpSigFetch.mockResolvedValueOnce(new Response('', {
-      status: 401,
-      headers: {
-        'aauth-requirement': 'requirement=auth-token; resource-token="rt1"',
-      },
-    }))
-    mockExchangeToken.mockResolvedValueOnce({
-      authToken: 'eyJ.cached.token',
-      expiresIn: 3600,
-    })
-    mockHttpSigFetch.mockResolvedValueOnce(new Response('ok1', { status: 200 }))
+  it('rejects with AAuthFetchError when nothing settles within maxPollDuration', async () => {
+    handle = (c) => {
+      if (c.url === `${PS}/person`) return json(202, {}, { location: `${PS}/pending/2`, 'aauth-requirement': 'requirement=interaction; code="WXYZ"' })
+      if (c.url === `${PS}/pending/2`) return json(202, { status: 'pending' })
+      return json(401, {}, { 'aauth-requirement': 'requirement=person-token' })
+    }
+    const fetch = createAAuthFetch({ getKeyMaterial: async () => keyMaterial(), personServerUrl: PS, maxPollDuration: 0.001 })
+    const err = await fetch(`${RES}/me`).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(AAuthFetchError)
+    expect((err as InstanceType<typeof AAuthFetchError>).status).toBe(202)
+    expect((err as Error).message).toMatch(/timeout/)
+  })
 
+  it('rejects with the PS refusal', async () => {
+    handle = (c) => {
+      if (c.url === `${PS}/person`) return json(403, { error: 'access_denied', detail: 'The person said no' })
+      return json(401, {}, { 'aauth-requirement': 'requirement=person-token' })
+    }
+    const fetch = createAAuthFetch({ getKeyMaterial: async () => keyMaterial(), personServerUrl: PS })
+    const err = await fetch(`${RES}/me`).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(AAuthFetchError)
+    expect((err as InstanceType<typeof AAuthFetchError>).status).toBe(403)
+    expect((err as Error).message).toBe('AAuth flow failed (403): access_denied: The person said no')
+  })
+
+  it('an onInteraction that throws (non-interactive) stops the flow', async () => {
+    handle = (c) => {
+      if (c.url === `${PS}/person`) return json(202, {}, { location: `${PS}/pending/3`, 'aauth-requirement': 'requirement=interaction; code="Q"' })
+      return json(401, {}, { 'aauth-requirement': 'requirement=person-token' })
+    }
     const fetch = createAAuthFetch({
-      getKeyMaterial,
-      personServerUrl: 'https://auth.example',
-    })
-
-    // First request
-    await fetch('https://resource.example/api')
-    expect(mockExchangeToken).toHaveBeenCalledOnce()
-
-    // Second request — should use cached token directly
-    mockHttpSigFetch.mockResolvedValueOnce(new Response('ok2', { status: 200 }))
-    await fetch('https://resource.example/other')
-
-    // No additional exchange call
-    expect(mockExchangeToken).toHaveBeenCalledOnce()
-    // But the second request used the cached auth token
-    expect(mockHttpSigFetch).toHaveBeenCalledTimes(4)
-    const cachedCall = mockHttpSigFetch.mock.calls[3]
-    expect(cachedCall[1].signatureKey).toEqual({ type: 'jwt', jwt: 'eyJ.cached.token' })
-  })
-
-  it('returns approval 401 challenge as-is (no exchange needed)', async () => {
-    const response = new Response('', {
-      status: 401,
-      headers: { 'aauth-requirement': 'requirement=approval' },
-    })
-    mockHttpSigFetch.mockResolvedValueOnce(response)
-
-    const fetch = createAAuthFetch({ getKeyMaterial })
-    const result = await fetch('https://resource.example/api')
-
-    expect(result).toBe(response)
-    expect(mockExchangeToken).not.toHaveBeenCalled()
-  })
-
-  it('caches AAuth-Access token and sends as Authorization on next request', async () => {
-    // First request → 200 with AAuth-Access header
-    const firstResponse = new Response('ok', {
-      status: 200,
-      headers: { 'aauth-access': 'opaque-token-123' },
-    })
-    mockHttpSigFetch.mockResolvedValueOnce(firstResponse)
-
-    const fetch = createAAuthFetch({ getKeyMaterial })
-    await fetch('https://resource.example/api')
-
-    // Second request should use the access token via Authorization header
-    const secondResponse = new Response('ok2', { status: 200 })
-    mockHttpSigFetch.mockResolvedValueOnce(secondResponse)
-    await fetch('https://resource.example/other')
-
-    // Verify the second call sent the token under the AAuth scheme...
-    const secondCall = mockHttpSigFetch.mock.calls[1]
-    const headers = new Headers(secondCall[1].headers)
-    expect(headers.get('authorization')).toBe('AAuth opaque-token-123')
-    // ...and bound it to the signature (authorization in covered components).
-    expect(secondCall[1].components).toContain('authorization')
-  })
-
-  it('fires onOpaqueToken when a resource returns an AAuth-Access token', async () => {
-    mockHttpSigFetch.mockResolvedValueOnce(new Response('ok', {
-      status: 200,
-      headers: { 'aauth-access': 'fresh-opaque-token' },
-    }))
-
-    const onOpaqueToken = vi.fn()
-    const fetch = createAAuthFetch({ getKeyMaterial, onOpaqueToken })
-    await fetch('https://resource.example/api')
-
-    expect(onOpaqueToken).toHaveBeenCalledWith('fresh-opaque-token')
-  })
-
-  it('sends a seeded opaqueToken on the first request (two-party reuse)', async () => {
-    mockHttpSigFetch.mockResolvedValueOnce(new Response('ok', { status: 200 }))
-
-    const fetch = createAAuthFetch({ getKeyMaterial, opaqueToken: 'seeded-token' })
-    await fetch('https://resource.example/api')
-
-    // The very first call carries the seeded token, bound to the signature.
-    expect(mockHttpSigFetch).toHaveBeenCalledOnce()
-    const firstCall = mockHttpSigFetch.mock.calls[0]
-    const headers = new Headers(firstCall[1].headers)
-    expect(headers.get('authorization')).toBe('AAuth seeded-token')
-    expect(firstCall[1].components).toContain('authorization')
-  })
-
-  it('replaces cached access token when response includes new AAuth-Access', async () => {
-    // First request → 200 with AAuth-Access
-    mockHttpSigFetch.mockResolvedValueOnce(new Response('ok', {
-      status: 200,
-      headers: { 'aauth-access': 'token-v1' },
-    }))
-
-    const fetch = createAAuthFetch({ getKeyMaterial })
-    await fetch('https://resource.example/api')
-
-    // Second request uses token-v1, gets back token-v2
-    mockHttpSigFetch.mockResolvedValueOnce(new Response('ok', {
-      status: 200,
-      headers: { 'aauth-access': 'token-v2' },
-    }))
-    await fetch('https://resource.example/api')
-
-    // Third request should use token-v2
-    mockHttpSigFetch.mockResolvedValueOnce(new Response('ok', { status: 200 }))
-    await fetch('https://resource.example/api')
-
-    const thirdCall = mockHttpSigFetch.mock.calls[2]
-    const headers = new Headers(thirdCall[1].headers)
-    expect(headers.get('authorization')).toBe('AAuth token-v2')
-  })
-
-  it('passes enterprise hints to token exchange', async () => {
-    // -11: the resource challenges for a person token first, and only a
-    // request carrying one draws the auth-token challenge — the resource token
-    // names what the agent presented.
-    mockHttpSigFetch.mockResolvedValueOnce(new Response('', {
-      status: 401,
-      headers: { 'aauth-requirement': 'requirement=person-token' },
-    }))
-    mockPersonTokenGet.mockResolvedValueOnce('eyJ.person.token')
-    mockHttpSigFetch.mockResolvedValueOnce(new Response('', {
-      status: 401,
-      headers: {
-        'aauth-requirement': 'requirement=auth-token; resource-token="rt"',
+      getKeyMaterial: async () => keyMaterial(),
+      personServerUrl: PS,
+      onInteraction: (url, code) => {
+        throw new Error(`Consent required but --non-interactive set. URL: ${url}?code=${code}`)
       },
-    }))
-    mockExchangeToken.mockResolvedValueOnce({
-      authToken: 'tok',
-      expiresIn: 3600,
     })
-    mockHttpSigFetch.mockResolvedValueOnce(new Response('ok', { status: 200 }))
-
-    const fetch = createAAuthFetch({
-      getKeyMaterial,
-      personServerUrl: 'https://auth.example',
-      loginHint: 'user@acme.com',
-      tenant: 'acme.com',
-      domainHint: 'acme.com',
-    })
-    await fetch('https://resource.example/api')
-
-    expect(mockExchangeToken).toHaveBeenCalledWith(expect.objectContaining({
-      loginHint: 'user@acme.com',
-      tenant: 'acme.com',
-      domainHint: 'acme.com',
-    }))
+    await expect(fetch(`${RES}/me`)).rejects.toThrow(`URL: ${PS}/interact?code=Q`)
   })
 
-  describe('person tokens', () => {
-    it('401 requirement=person-token → mints one for the resource and retries with it', async () => {
-      mockHttpSigFetch.mockResolvedValueOnce(new Response('', {
-        status: 401,
-        headers: { 'aauth-requirement': 'requirement=person-token' },
-      }))
-      mockPersonTokenGet.mockResolvedValueOnce('eyJ.person.token')
-      const okResponse = new Response('{"data":"ok"}', { status: 200 })
-      mockHttpSigFetch.mockResolvedValueOnce(okResponse)
-
-      const onPersonToken = vi.fn()
-      const fetch = createAAuthFetch({
-        getKeyMaterial,
-        personServerUrl: 'https://ps.example',
-        missionS256: MISSION,
-        onPersonToken,
-      })
-      const result = await fetch('https://resource.example/api')
-
-      expect(result).toBe(okResponse)
-
-      // One cache per fetch instance, pointed at the agent's person server...
-      expect(mockCreatePersonTokenCache).toHaveBeenCalledOnce()
-      expect(mockCreatePersonTokenCache).toHaveBeenCalledWith(expect.objectContaining({
-        personServerUrl: 'https://ps.example',
-      }))
-      // ...and the token is asked for by resource identifier, under the mission.
-      expect(mockPersonTokenGet).toHaveBeenCalledWith('https://resource.example', MISSION)
-
-      // The retry presents it via Signature-Key in place of the agent token.
-      expect(mockHttpSigFetch).toHaveBeenCalledTimes(2)
-      expect(mockHttpSigFetch.mock.calls[1][1].signatureKey)
-        .toEqual({ type: 'jwt', jwt: 'eyJ.person.token' })
-      expect(onPersonToken).toHaveBeenCalledWith('eyJ.person.token', 'https://resource.example')
+  describe('session tokens (AAuth-Access)', () => {
+    it('reports one a resource returns and presents it on the next call', async () => {
+      handle = (c) => (c.headers.authorization === 'AAuth s-1' ? json(200, { again: true }) : json(200, { first: true }, { 'aauth-access': 's-1' }))
+      const onOpaqueToken = vi.fn()
+      const fetch = createAAuthFetch({ getKeyMaterial: async () => keyMaterial(), onOpaqueToken })
+      await fetch(`${RES}/a`)
+      expect(onOpaqueToken).toHaveBeenCalledWith('s-1')
+      const res = await fetch(`${RES}/b`)
+      expect(await res.json()).toEqual({ again: true })
+      expect(calls[1]).toMatchObject({ typ: 'aa-agent+jwt', headers: { authorization: 'AAuth s-1' } })
     })
 
-    it('asks for a missionless person token when no mission is configured', async () => {
-      mockHttpSigFetch.mockResolvedValueOnce(new Response('', {
-        status: 401,
-        headers: { 'aauth-requirement': 'requirement=person-token' },
-      }))
-      mockPersonTokenGet.mockResolvedValueOnce('pt')
-      mockHttpSigFetch.mockResolvedValueOnce(new Response('ok', { status: 200 }))
-
-      const fetch = createAAuthFetch({ getKeyMaterial, personServerUrl: 'https://ps.example' })
-      await fetch('https://resource.example/api')
-
-      expect(mockPersonTokenGet).toHaveBeenCalledWith('https://resource.example', undefined)
+    it('presents a seeded one on the first call', async () => {
+      handle = () => json(200, {})
+      const onOpaqueToken = vi.fn()
+      const fetch = createAAuthFetch({ getKeyMaterial: async () => keyMaterial(), opaqueToken: 'seeded', onOpaqueToken })
+      await fetch(`${RES}/a`)
+      expect(calls[0].headers.authorization).toBe('AAuth seeded')
+      expect(onOpaqueToken).not.toHaveBeenCalled()
     })
 
-    it('after a person token the auth-token challenge still runs', async () => {
-      // person-token challenge → person token → resource now issues a resource
-      // token, which the agent takes to its PS.
-      mockHttpSigFetch.mockResolvedValueOnce(new Response('', {
-        status: 401,
-        headers: { 'aauth-requirement': 'requirement=person-token' },
-      }))
-      mockPersonTokenGet.mockResolvedValueOnce('pt')
-      mockHttpSigFetch.mockResolvedValueOnce(new Response('', {
-        status: 401,
-        headers: { 'aauth-requirement': 'requirement=auth-token; resource-token="rt-with-mission"' },
-      }))
-      mockExchangeToken.mockResolvedValueOnce({ authToken: 'at', expiresIn: 3600 })
-      const okResponse = new Response('ok', { status: 200 })
-      mockHttpSigFetch.mockResolvedValueOnce(okResponse)
-
-      const fetch = createAAuthFetch({
-        getKeyMaterial,
-        personServerUrl: 'https://ps.example',
-        missionS256: MISSION,
-      })
-      const result = await fetch('https://resource.example/api')
-
-      expect(result).toBe(okResponse)
-      expect(mockExchangeToken).toHaveBeenCalledWith(expect.objectContaining({
-        resourceToken: 'rt-with-mission',
-        presentedToken: 'pt',
-      }))
-      expect(mockHttpSigFetch.mock.calls[2][1].signatureKey)
-        .toEqual({ type: 'jwt', jwt: 'at' })
-    })
-
-    it('returns the 401 as-is when the agent has no person server', async () => {
-      const challenge = new Response('', {
-        status: 401,
-        headers: { 'aauth-requirement': 'requirement=person-token' },
-      })
-      mockHttpSigFetch.mockResolvedValueOnce(challenge)
-
-      // No personServerUrl → no person server → the requirement is unsatisfiable.
-      const fetch = createAAuthFetch({ getKeyMaterial })
-      const result = await fetch('https://resource.example/api')
-
-      expect(result).toBe(challenge)
-      expect(mockCreatePersonTokenCache).not.toHaveBeenCalled()
+    it('a replacement replaces it', async () => {
+      handle = (c) => json(200, {}, c.headers.authorization === 'AAuth seeded' ? { 'aauth-access': 'rolled' } : {})
+      const onOpaqueToken = vi.fn()
+      const fetch = createAAuthFetch({ getKeyMaterial: async () => keyMaterial(), opaqueToken: 'seeded', onOpaqueToken })
+      await fetch(`${RES}/a`)
+      await fetch(`${RES}/b`)
+      expect(onOpaqueToken).toHaveBeenCalledWith('rolled')
+      expect(calls[1].headers.authorization).toBe('AAuth rolled')
     })
   })
 
-  describe('presented tokens (AAuth -11, issue #152)', () => {
-    it('refuses an auth-token challenge on a request that presented nothing', async () => {
-      // A resource MUST NOT issue this challenge to a request carrying neither
-      // a person token nor an auth token: it has nothing to name.
-      mockHttpSigFetch.mockResolvedValueOnce(new Response('', {
-        status: 401,
-        headers: { 'aauth-requirement': 'requirement=auth-token; resource-token="rt"' },
-      }))
-      const fetch = createAAuthFetch({ getKeyMaterial, personServerUrl: 'https://ps.example' })
-      await expect(fetch('https://resource.example/api')).rejects.toThrow(/presented no person token or auth token/)
-      expect(mockExchangeToken).not.toHaveBeenCalled()
-    })
+  describe('declared operations (OpenAPI vocabulary)', () => {
+    const DOC = `${RES}/openapi.json`
+    function r3Resource(mode: string, extra: Record<string, unknown> = {}): void {
+      wellKnown[`${RES}/.well-known/aauth-resource.json`] = {
+        issuer: RES,
+        authorization_endpoint: `${RES}/authorize`,
+        r3_vocabularies: { 'urn:aauth:vocabulary:openapi': DOC },
+        ...extra,
+      }
+      wellKnown[DOC] = {
+        openapi: '3.1.0',
+        paths: {
+          '/items/{id}': { get: { operationId: 'getItem', 'x-aauth-access-mode': mode } },
+          '/items/new': { get: { operationId: 'newItem', 'x-aauth-access-mode': 'agent-token' } },
+        },
+      }
+    }
 
-    it('step-up: a cached auth token drawing requirement=auth-token is what the agent presents', async () => {
-      // First call: person token → resource token → auth token, cached.
-      mockHttpSigFetch.mockResolvedValueOnce(new Response('', {
-        status: 401,
-        headers: { 'aauth-requirement': 'requirement=person-token' },
-      }))
-      mockPersonTokenGet.mockResolvedValueOnce('pt')
-      mockHttpSigFetch.mockResolvedValueOnce(new Response('', {
-        status: 401,
-        headers: { 'aauth-requirement': 'requirement=auth-token; resource-token="rt-1"' },
-      }))
-      mockExchangeToken.mockResolvedValueOnce({ authToken: 'at-1', expiresIn: 3600 })
-      mockHttpSigFetch.mockResolvedValueOnce(new Response('ok', { status: 200 }))
-      const fetch = createAAuthFetch({ getKeyMaterial, personServerUrl: 'https://ps.example' })
-      await fetch('https://resource.example/read')
-
-      // Second call presents the cached auth token; the resource wants more
-      // (a step-up) and names that auth token in a new resource token.
-      mockHttpSigFetch.mockResolvedValueOnce(new Response('', {
-        status: 401,
-        headers: { 'aauth-requirement': 'requirement=auth-token; resource-token="rt-2"' },
-      }))
-      mockExchangeToken.mockResolvedValueOnce({ authToken: 'at-2', expiresIn: 1800 })
-      const okResponse = new Response('written', { status: 200 })
-      mockHttpSigFetch.mockResolvedValueOnce(okResponse)
-      const result = await fetch('https://resource.example/write', { method: 'POST' })
-
-      expect(result).toBe(okResponse)
-      expect(mockExchangeToken).toHaveBeenLastCalledWith(expect.objectContaining({
-        resourceToken: 'rt-2',
-        presentedToken: 'at-1',
-      }))
-      // No new person token was requested for the step-up.
-      expect(mockPersonTokenGet).toHaveBeenCalledTimes(1)
-      // The retry carried the stepped-up token.
-      expect(lastCall().signatureKey).toEqual({ type: 'jwt', jwt: 'at-2' })
-    })
-
-    it('clock_skew on a cached auth token: returns the 401 and keeps the token (wait, do not refresh)', async () => {
-      mockHttpSigFetch.mockResolvedValueOnce(new Response('', {
-        status: 401,
-        headers: { 'aauth-requirement': 'requirement=person-token' },
-      }))
-      mockPersonTokenGet.mockResolvedValueOnce('pt')
-      mockHttpSigFetch.mockResolvedValueOnce(new Response('', {
-        status: 401,
-        headers: { 'aauth-requirement': 'requirement=auth-token; resource-token="rt-1"' },
-      }))
-      mockExchangeToken.mockResolvedValueOnce({ authToken: 'at-1', expiresIn: 3600 })
-      mockHttpSigFetch.mockResolvedValueOnce(new Response('ok', { status: 200 }))
-      const fetch = createAAuthFetch({ getKeyMaterial, personServerUrl: 'https://ps.example' })
-      await fetch('https://resource.example/read')
-
-      const skewed = new Response('', {
-        status: 401,
-        headers: { 'signature-error': 'error=clock_skew' },
+    it('authorize-first: declares the operation, exchanges, opens with the auth token', async () => {
+      r3Resource('auth-token')
+      const granted = jwt('aa-auth+jwt', { r3_granted: { vocabulary: 'urn:aauth:vocabulary:openapi', operations: [{ operationId: 'getItem' }] } })
+      handle = (c) => {
+        if (c.url === `${PS}/person`) return json(200, { person_token: jwt('aa-person+jwt'), expires_in: 3600 })
+        if (c.url === `${RES}/authorize`) return json(200, { resource_token: jwt('aa-resource+jwt') })
+        if (c.url === `${PS}/token`) return json(200, { auth_token: granted, expires_in: 3600 })
+        if (c.jwt === granted) return json(200, { item: 7 })
+        return json(500, {})
+      }
+      const fetch = createAAuthFetch({ getKeyMaterial: async () => keyMaterial(), personServerUrl: PS })
+      const res = await fetch(`${RES}/items/7`)
+      expect(await res.json()).toEqual({ item: 7 })
+      expect(calls.map((c) => c.url)).toEqual([`${PS}/person`, `${RES}/authorize`, `${PS}/token`, `${RES}/items/7`])
+      expect(bodyOf(calls[1])).toEqual({
+        r3_operations: { vocabulary: 'urn:aauth:vocabulary:openapi', operations: [{ operationId: 'getItem' }] },
       })
-      mockHttpSigFetch.mockResolvedValueOnce(skewed)
-      const result = await fetch('https://resource.example/read')
-      expect(result).toBe(skewed)
-      expect(mockExchangeToken).toHaveBeenCalledTimes(1)
-      expect(mockPersonTokenGet).toHaveBeenCalledTimes(1)
+      expect(calls[1].typ).toBe('aa-person+jwt')
 
-      // The cached token is still presented next time.
-      mockHttpSigFetch.mockResolvedValueOnce(new Response('ok', { status: 200 }))
-      await fetch('https://resource.example/read')
-      expect(lastCall().signatureKey).toEqual({ type: 'jwt', jwt: 'at-1' })
+      // Held: the next call of the operation it grants presents it at once.
+      calls = []
+      await fetch(`${RES}/items/8`)
+      expect(calls.map((c) => c.url)).toEqual([`${RES}/items/8`])
+    })
+
+    it('an agent-token operation opens with the agent token (the literal path wins)', async () => {
+      r3Resource('auth-token')
+      handle = () => json(200, { fresh: true })
+      const fetch = createAAuthFetch({ getKeyMaterial: async () => keyMaterial(), personServerUrl: PS })
+      await fetch(`${RES}/items/new`)
+      expect(calls).toHaveLength(1)
+      expect(calls[0].typ).toBe('aa-agent+jwt')
+    })
+
+    it('per-call: the proposal token is presented once and not held', async () => {
+      r3Resource('per-call')
+      const proposals: string[] = []
+      handle = (c) => {
+        if (c.url === `${PS}/person`) return json(200, { person_token: jwt('aa-person+jwt'), expires_in: 3600 })
+        if (c.url === `${RES}/authorize`) return json(200, { resource_token: jwt('aa-resource+jwt') })
+        if (c.url === `${PS}/token`) {
+          const rt = bodyOf(c).resource_token as string
+          const perCall = claimsOf(rt).r3_uri !== undefined
+          const at = jwt('aa-auth+jwt', perCall
+            ? { r3_per_call: { vocabulary: 'urn:aauth:vocabulary:openapi', operations: [{ operationId: 'getItem' }] } }
+            : { r3_granted: { vocabulary: 'urn:aauth:vocabulary:openapi', operations: [{ operationId: 'getItem' }] } })
+          if (perCall) proposals.push(at)
+          return json(200, { auth_token: at, expires_in: 3600 })
+        }
+        if (proposals.includes(c.jwt!)) return json(200, { done: true })
+        const rt = jwt('aa-resource+jwt', { r3_uri: `${RES}/proposals/1`, r3_s256: 'h' })
+        return json(401, {}, { 'aauth-requirement': `requirement=auth-token; resource-token="${rt}"` })
+      }
+      const fetch = createAAuthFetch({ getKeyMaterial: async () => keyMaterial(), personServerUrl: PS })
+      expect((await fetch(`${RES}/items/1`)).status).toBe(200)
+      expect((await fetch(`${RES}/items/2`)).status).toBe(200)
+      expect(proposals).toHaveLength(2)
+      expect(resourceCalls().filter((c) => proposals.includes(c.jwt!))).toHaveLength(2)
     })
   })
 
-  describe('PS/AS body signing', () => {
-    it('hands token exchange a PS-flavoured signedFetch, and the resource one an unflavoured one', async () => {
-      // -11: the resource challenges for a person token first, and only a
-      // request carrying one draws the auth-token challenge — the resource token
-      // names what the agent presented.
-      mockHttpSigFetch.mockResolvedValueOnce(new Response('', {
-        status: 401,
-        headers: { 'aauth-requirement': 'requirement=person-token' },
-      }))
-      mockPersonTokenGet.mockResolvedValueOnce('eyJ.person.token')
-      mockHttpSigFetch.mockResolvedValueOnce(new Response('', {
-        status: 401,
-        headers: { 'aauth-requirement': 'requirement=auth-token; resource-token="rt"' },
-      }))
-      mockExchangeToken.mockResolvedValueOnce({ authToken: 'at', expiresIn: 3600 })
-      mockHttpSigFetch.mockResolvedValueOnce(new Response('ok', { status: 200 }))
-
-      const fetch = createAAuthFetch({
-        getKeyMaterial,
-        personServerUrl: 'https://ps.example',
-        missionS256: MISSION,
-      })
-      await fetch('https://resource.example/api', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{"q":1}',
-      })
-
-      // The resource-facing POST carries no component list — a resource states
-      // its own needs via additional_signature_components.
-      expect(mockHttpSigFetch.mock.calls[0][1].components).toBeUndefined()
-
-      // Prove the fetch passed to exchangeToken signs bodies: run a POST
-      // through it and check the covered components.
-      const psSignedFetch = mockExchangeToken.mock.calls[0][0].signedFetch
-      mockHttpSigFetch.mockResolvedValueOnce(new Response('{}', { status: 200 }))
-      await psSignedFetch('https://ps.example/aauth/token/auth', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: '{"resource_token":"rt"}',
-      })
-      const psComponents: string[] = lastCall().components
-      expect(psComponents).toContain('content-digest')
-      expect(psComponents).toContain('content-type')
+  describe('account authorization', () => {
+    it('opens with the account token and reuses it', async () => {
+      wellKnown[`${RES}/.well-known/aauth-resource.json`] = {
+        issuer: RES,
+        authorization_endpoint: `${RES}/authorize`,
+        connection: { endpoint: `${RES}/connections` },
+      }
+      const account = jwt('aa-auth+jwt', { account: 'me@example.com' })
+      handle = (c) => {
+        if (c.url === `${PS}/person`) return json(200, { person_token: jwt('aa-person+jwt'), expires_in: 3600 })
+        if (c.url === `${RES}/authorize` && c.method === 'POST') return json(200, { resource_token: jwt('aa-resource+jwt') })
+        if (c.url === `${PS}/token`) return json(200, { auth_token: account, expires_in: 3600 })
+        if (c.jwt === account) return json(200, { mail: [] })
+        return json(401, {}, { 'aauth-requirement': 'requirement=person-token' })
+      }
+      const fetch = createAAuthFetch({ getKeyMaterial: async () => keyMaterial(), personServerUrl: PS, account: 'me@example.com' })
+      const res = await fetch(`${RES}/mail`)
+      expect(await res.json()).toEqual({ mail: [] })
+      const authorize = calls.find((c) => c.url === `${RES}/authorize` && c.method === 'POST')!
+      expect(bodyOf(authorize)).toEqual({ account: 'me@example.com' })
+      calls = []
+      await fetch(`${RES}/mail`)
+      expect(calls).toHaveLength(1)
+      expect(calls[0].jwt).toBe(account)
     })
+  })
 
-    it('gives the person token client the same PS-flavoured fetch', async () => {
-      mockHttpSigFetch.mockResolvedValueOnce(new Response('', {
-        status: 401,
-        headers: { 'aauth-requirement': 'requirement=person-token' },
-      }))
-      mockPersonTokenGet.mockResolvedValueOnce('pt')
-      mockHttpSigFetch.mockResolvedValueOnce(new Response('ok', { status: 200 }))
-
-      const fetch = createAAuthFetch({
-        getKeyMaterial,
-        personServerUrl: 'https://ps.example',
-        missionS256: MISSION,
-      })
-      await fetch('https://resource.example/api')
-
-      const psSignedFetch = mockCreatePersonTokenCache.mock.calls[0][0].signedFetch as
-        (url: string, init: RequestInit) => Promise<Response>
-      mockHttpSigFetch.mockResolvedValueOnce(new Response('{}', { status: 200 }))
-      await psSignedFetch('https://ps.example/aauth/token/person', {
+  describe('MCP vocabulary', () => {
+    it('routes tools/call by tool name under the resource access_mode', async () => {
+      const MCP = `${RES}/mcp`
+      wellKnown[`${RES}/.well-known/aauth-resource.json`] = {
+        issuer: RES,
+        access_mode: 'auth-token',
+        authorization_endpoint: `${RES}/authorize`,
+        r3_vocabularies: { 'urn:aauth:vocabulary:mcp': MCP },
+      }
+      const granted = jwt('aa-auth+jwt')
+      handle = (c) => {
+        if (c.url === `${PS}/person`) return json(200, { person_token: jwt('aa-person+jwt'), expires_in: 3600 })
+        if (c.url === `${RES}/authorize`) return json(200, { resource_token: jwt('aa-resource+jwt') })
+        if (c.url === `${PS}/token`) return json(200, { auth_token: granted, expires_in: 3600 })
+        return json(200, { jsonrpc: '2.0', id: 1, result: {} })
+      }
+      const fetch = createAAuthFetch({ getKeyMaterial: async () => keyMaterial(), personServerUrl: PS })
+      await fetch(MCP, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ resource: 'https://resource.example', mission_s256: MISSION }),
+        headers: { 'content-type': 'application/json', 'mcp-session-id': 'abc' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'search', arguments: {} } }),
       })
-      const psComponents: string[] = lastCall().components
-      expect(psComponents).toContain('content-digest')
-      expect(psComponents).toContain('content-type')
+      const authorize = calls.find((c) => c.url === `${RES}/authorize`)!
+      expect(bodyOf(authorize)).toEqual({ r3_operations: { vocabulary: 'urn:aauth:vocabulary:mcp', operations: [{ tool: 'search' }] } })
+      const call = calls.at(-1)!
+      expect(call).toMatchObject({ jwt: granted, headers: { 'mcp-session-id': 'abc' } })
     })
+  })
+
+  it('takes PS metadata from personServerMetadata, and reports a fetched copy to onMetadata', async () => {
+    threeParty()
+    const cached = createAAuthFetch({ getKeyMaterial: async () => keyMaterial(), personServerUrl: PS, personServerMetadata: PS_META })
+    await cached(`${RES}/me`)
+    expect(unsigned).not.toContain(`${PS}/.well-known/aauth-person.json`)
+
+    const onMetadata = vi.fn()
+    const fresh = createAAuthFetch({ getKeyMaterial: async () => keyMaterial(), personServerUrl: PS, onMetadata })
+    await fresh(`${RES}/me`)
+    expect(onMetadata).toHaveBeenCalledWith(PS_META)
+  })
+
+  it('narrates the flow through onEvent', async () => {
+    threeParty()
+    const events: AAuthEvent[] = []
+    const fetch = createAAuthFetch({ getKeyMaterial: async () => keyMaterial(), personServerUrl: PS, onEvent: (e) => events.push(e) })
+    await fetch(`${RES}/me`)
+    const steps = events.map((e) => `${e.step}:${e.phase}`)
+    expect(steps).toEqual([
+      'resource_metadata_request:start',
+      'resource_metadata_request:done',
+      'signed_request:start',
+      'signed_request:done',
+      'challenge_received:info',
+      'ps_metadata_request:start',
+      'ps_metadata_request:done',
+      'ps_person_token_request:start',
+      'ps_person_token_request:done',
+      'person_token_received:info',
+      'retry_with_person_token:start',
+      'retry_with_person_token:done',
+      'challenge_received:info',
+      'ps_token_request:start',
+      'ps_token_request:done',
+      'auth_token_received:info',
+      'retry_with_auth_token:start',
+      'retry_with_auth_token:done',
+    ])
+    const done = events.find((e) => e.step === 'retry_with_auth_token' && e.phase === 'done')!
+    expect(done.status).toBe(200)
+    expect(done.request_headers).toMatchObject({ signature: 'sig=:x:' })
+    expect(events.find((e) => e.step === 'challenge_received')).toMatchObject({ requirement: 'person-token' })
+  })
+
+  it('needs an agent token', async () => {
+    const fetch = createAAuthFetch({ getKeyMaterial: async () => ({ signingKey: SIGNING_KEY, signatureKey: { type: 'hwk' } }) })
+    await expect(fetch(`${RES}/a`)).rejects.toThrow(TypeError)
+  })
+
+  it('sends string and URLSearchParams bodies, and refuses others', async () => {
+    handle = () => json(200, {})
+    const fetch = createAAuthFetch({ getKeyMaterial: async () => keyMaterial() })
+    await fetch(`${RES}/a`, { method: 'POST', body: new URLSearchParams({ a: '1' }) })
+    expect(calls[0]).toMatchObject({ body: 'a=1', headers: { 'content-type': 'application/x-www-form-urlencoded;charset=UTF-8' } })
+    await expect(fetch(`${RES}/a`, { method: 'POST', body: new Blob(['x']) })).rejects.toThrow(TypeError)
+  })
+})
+
+describe('routeOpenAPI', () => {
+  const doc = {
+    openapi: '3.1.0',
+    servers: [{ url: 'https://api.example/v1' }],
+    paths: {
+      '/users/{id}': { get: { operationId: 'getUser', 'x-aauth-access-mode': 'person-token' }, delete: { operationId: 'deleteUser' } },
+      '/users/me': { get: { operationId: 'getMe' } },
+      '/files/{name}.{ext}': { get: { operationId: 'getFile' } },
+    },
+  }
+  const at = (path: string) => new URL(`https://api.example${path}`)
+
+  it('matches under the server path, literal before template', () => {
+    expect(routeOpenAPI(doc, 'GET', at('/v1/users/42'))).toEqual({ operationId: 'getUser', accessMode: 'person-token' })
+    expect(routeOpenAPI(doc, 'GET', at('/v1/users/me'))).toEqual({ operationId: 'getMe' })
+    expect(routeOpenAPI(doc, 'DELETE', at('/v1/users/42'))).toEqual({ operationId: 'deleteUser' })
+    expect(routeOpenAPI(doc, 'GET', at('/v1/files/a.txt'))).toEqual({ operationId: 'getFile' })
+  })
+
+  it('does not match outside the server path, another method, or another shape', () => {
+    expect(routeOpenAPI(doc, 'GET', at('/users/42'))).toBeUndefined()
+    expect(routeOpenAPI(doc, 'POST', at('/v1/users/42'))).toBeUndefined()
+    expect(routeOpenAPI(doc, 'GET', at('/v1/users/42/posts'))).toBeUndefined()
+    expect(routeOpenAPI({ paths: 'nope' }, 'GET', at('/v1/users/42'))).toBeUndefined()
   })
 })

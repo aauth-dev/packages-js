@@ -42,7 +42,17 @@ const { FakeTokenExchangeError } = vi.hoisted(() => ({
   },
 }))
 
+const { FakeAAuthFetchError } = vi.hoisted(() => ({
+  FakeAAuthFetchError: class extends Error {
+    constructor(public readonly status: number, public readonly body?: unknown) {
+      super(`AAuth flow failed (${status})`)
+      this.name = 'AAuthFetchError'
+    }
+  },
+}))
+
 vi.mock('@aauth/agent', () => ({
+  AAuthFetchError: FakeAAuthFetchError,
   createSignedFetch: mockCreateSignedFetch,
   createAAuthFetch: mockCreateAAuthFetch,
   exchangeToken: mockExchangeToken,
@@ -79,7 +89,7 @@ import {
   tryParseJson,
 } from './handlers.js'
 import { readConfig, getAgentConfig, readCachedMetadata, writeCachedMetadata, evictCachedMetadata } from '@aauth/local-keys'
-import { TokenExchangeError } from '@aauth/agent'
+import { AAuthFetchError, TokenExchangeError } from '@aauth/agent'
 import open from 'open'
 
 // --- Helpers ---
@@ -245,6 +255,21 @@ describe('runWithMetadataSelfHeal', () => {
     expect(evictCachedMetadata).toHaveBeenCalledWith('ps.com')
     expect(run).toHaveBeenCalledTimes(2)
     expect(run).toHaveBeenNthCalledWith(2, undefined) // retry forces a fresh fetch
+  })
+
+  it('evicts and retries once on a 404 the default flow (createAAuthFetch) rejects with', async () => {
+    const run = vi.fn()
+      .mockRejectedValueOnce(new AAuthFetchError(404, { error: 'not_found' }))
+      .mockResolvedValueOnce(undefined)
+    await runWithMetadataSelfHeal('https://ps.com', meta, run)
+    expect(evictCachedMetadata).toHaveBeenCalledWith('ps.com')
+    expect(run).toHaveBeenNthCalledWith(2, undefined)
+  })
+
+  it('does NOT self-heal a 403 the default flow rejects with', async () => {
+    const run = vi.fn().mockRejectedValue(new AAuthFetchError(403, { error: 'access_denied' }))
+    await expect(runWithMetadataSelfHeal('https://ps.com', meta, run)).rejects.toThrow()
+    expect(evictCachedMetadata).not.toHaveBeenCalled()
   })
 
   it('self-heals on a network error (TypeError) reaching the cached endpoint', async () => {
@@ -594,6 +619,22 @@ describe('handleFullFlow', () => {
     expect(mockCreateAAuthFetch).toHaveBeenCalledWith(expect.objectContaining({
       personServerMetadata: meta,
     }))
+  })
+
+  it('passes --account through', async () => {
+    mockAAuthFetch.mockResolvedValueOnce(new Response('{}', { status: 200 }))
+    const stdout = captureStdout()
+    try {
+      await handleFullFlow(
+        { url: 'https://resource.example/api', nonInteractive: false, explain: false, account: 'me@example.com' },
+        { method: 'GET', headers: new Headers() },
+        fakeGetKeyMaterial,
+        'https://ps.example.com',
+      )
+    } finally {
+      stdout.restore()
+    }
+    expect(mockCreateAAuthFetch).toHaveBeenCalledWith(expect.objectContaining({ account: 'me@example.com' }))
   })
 
   it('works without person server (identity-only resources)', async () => {

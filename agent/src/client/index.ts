@@ -36,6 +36,7 @@ export type {
   InvokeOptions,
   InvokeResult,
   PlannedOperation,
+  PSMetadata,
   PSTokenHints,
 } from './client.js'
 

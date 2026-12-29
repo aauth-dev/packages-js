@@ -36,6 +36,13 @@ token from the PS's `person_token_endpoint` when a resource answers
 PS's `auth_token_endpoint`. Without one it can only reach resources that serve on
 agent identity alone, and it says so on stderr at startup.
 
+The flow is `@aauth/agent`'s `createAAuthFetch`, on the same AAuth client as
+mcp.aauth.dev: it holds the tokens it obtains and opens later requests with
+them, reads the server's `/.well-known/aauth-resource.json`, and at a server
+that publishes the MCP vocabulary and a resource-wide `access_mode` it
+authorizes a `tools/call` for that tool at the `authorization_endpoint` before
+calling.
+
 ### Claude Code Configuration
 
 Add to your MCP server config:
