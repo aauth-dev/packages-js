@@ -99,7 +99,7 @@ For resources that work with just an agent token (no authorization needed):
 npx @aauth/fetch https://whoami.aauth.dev
 ```
 
-If the resource returns a 401 challenge, fetch automatically handles the authorization flow — exchanging tokens with the person server, surfacing a consent URL (+ QR) if approval is needed, and retrying. (Pass `--browser` to auto-open the URL instead of printing it.)
+If the resource returns a 401 challenge, fetch automatically handles the authorization flow — exchanging tokens with the person server, surfacing a consent URL (+ QR) if approval is needed, and retrying. (Pass `--browser` to auto-open the URL instead of printing it.) It runs the same agent side as mcp.aauth.dev: it reads the resource's `/.well-known/aauth-resource.json`, and when the call is an operation the resource's OpenAPI vocabulary annotates, it opens with what that operation declares — authorize-first at the resource's `authorization_endpoint` for `auth-token`, a per-call proposal for `per-call`. At a resource that publishes `connection` it opens with an account token; pass `--account` when you have more than one account connected there.
 
 ## One-shot with scopes
 
@@ -373,14 +373,16 @@ Each distinct summary/description prints **once per step**: repeated events
 (the final poll's 200) brings fresh lines.
 
 Step vocabulary, in flow order — `*_endpoint` is a person-server hop, `*_request` is
-a resource call: `ps_metadata` → `person_token_endpoint` (get a person token for this
+a resource call: `resource_metadata` (and `vocabulary`, when the resource publishes one)
+→ `ps_metadata` → `person_token_endpoint` (get a person token for this
 resource; under AAuth -11 a resource verifies one before it will issue a resource
 token) → `agent_token_request` (a 2xx here is identity-based access, a 401 starts the
 three-party flow) → `requirement_parsed` → `auth_token_endpoint` (renamed from
 `token_endpoint`; 202 = consent needed, 200 = consent on file) →
 `interaction_required` → `consent_poll` (repeats; the final 200's body carries the
 issued `auth_token`) → `auth_token_request` (the authorized call). R3 flows start with
-`authorize_request` instead of a 401. `operation_annotations` appears whenever the
+`authorize_request` instead of a 401 (and account-authorization resources with
+`connections_request` when the agent has to learn which account). `operation_annotations` appears whenever the
 body just fetched was an annotated OpenAPI document.
 
 ### Following along (for agents narrating a flow)

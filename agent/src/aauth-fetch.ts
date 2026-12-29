@@ -1,551 +1,760 @@
-import { fetch as httpSigFetch, DEFAULT_COMPONENTS_GET, DEFAULT_COMPONENTS_BODY } from '@hellocoop/httpsig'
-import { createSignedFetch } from './signed-fetch.js'
-import { parseRequirementHeader } from '@aauth/protocol'
+// createAAuthFetch: a fetch that speaks AAuth, built on the AAuth client
+// (./client/) — the agent side @aauth/proxy runs: person, auth and session
+// tokens held per resource, account and mission; authorize-first at a
+// resource's authorization endpoint; account authorization; per-call
+// proposals; budgets; and the requirement loop.
+//
+// The client is non-blocking: an interaction, or a PS still reaching the
+// person, comes back for the caller to surface. A fetch is one blocking call,
+// so this waits — the interaction goes to `onInteraction`, the pending URL is
+// polled until it settles or `maxPollDuration` runs out, and the call is made
+// again with what the pending delivered.
+//
+// What the client plans the opening credential from:
+//   - an operation in a vocabulary the resource publishes (`r3_vocabularies`
+//     in /.well-known/aauth-resource.json): OpenAPI by method and path, MCP by
+//     the `tools/call` tool name. Its access mode is the operation's
+//     `x-aauth-access-mode`, else the resource's `access_mode`.
+//   - otherwise the request is undeclared. It opens with what this fetch
+//     already holds for the resource — an auth token, a person token, a
+//     session token — or the agent token, and follows AAuth-Requirement.
+
+import { fetch as httpsigFetch } from '@hellocoop/httpsig'
+import { buildCapabilitiesHeader, parseRequirementHeader, TOKEN_TYP } from '@aauth/protocol'
 import type { Capability } from '@aauth/protocol'
-import { exchangeToken } from './token-exchange.js'
+import { adoptSettled, invokeOperation, makeAgentPoll, pollUntilDone, safeBody } from './client/client.js'
+import type { AAuthClientConfig, AgentSigningKey, InvokeResult, PlannedOperation, PSMetadata } from './client/client.js'
+import { agentTokenPs, decodeJwtHeader } from './client/jwt.js'
+import type { AAuthResource, ConnectionMetadata } from './client/resource.js'
+import { createMemoryTokenStore, grantsOperation, isLive } from './client/tokens.js'
+import type { TokenKey, TokenRecord, TokenStore } from './client/tokens.js'
 import type { PersonServerMetadata } from './token-exchange.js'
-import { createPersonTokenCache } from './person-token.js'
-import type { PersonTokenCache } from './person-token.js'
-import { pollDeferred } from './deferred.js'
-import {
-  summarizeResponseHeaders,
-  decodeSignatureKey,
-  captureSentFromHttpsig,
-  peekResponseBody,
-  decodeJwtPayloadSafe,
-} from './log-helpers.js'
-import type { GetKeyMaterial, FetchLike, OnEvent, CapturedSent } from './types.js'
+import { captureSentFromHttpsig, decodeJwtPayloadSafe, peekResponseBody, summarizeResponseHeaders } from './log-helpers.js'
+import type { FetchLike, GetKeyMaterial, OnEvent } from './types.js'
 
 export interface AAuthFetchOptions {
+  /**
+   * The agent's key and agent token. Called once per request; a new agent
+   * token (a new key) drops every token held for the old one.
+   */
   getKeyMaterial: GetKeyMaterial
   /**
-   * The agent's person server — the `ps` claim of its agent token. Both the
-   * person-token hop (`person_token_endpoint`) and the auth-token hop
-   * (`auth_token_endpoint`) go here, which is why the name says "person" and
-   * not "auth": under -11 the PS has two token endpoints and "auth" would name
-   * the wrong one.
+   * The agent's person server — the `ps` claim of its agent token. Defaults to
+   * that claim. Person tokens and auth tokens both come from here.
    */
   personServerUrl?: string
-  /** Cached PS metadata; when provided, both hops skip the /.well-known fetch. */
+  /** Cached PS metadata; when provided, the /.well-known fetch is skipped. */
   personServerMetadata?: PersonServerMetadata
   /** Called with freshly-fetched metadata so the caller can persist it. */
   onMetadata?: (metadata: PersonServerMetadata) => void
-  /** Called with the auth token minted during a challenge exchange, so the caller
-   * can surface it as a reusable credential (e.g. `fetch --with-token`). */
+  /** Called with each auth token the PS issues, so the caller can surface it
+   * as a reusable credential (e.g. `fetch --emit`). */
   onAuthToken?: (authToken: string, expiresIn: number) => void
-  /** Called with each person token minted for a resource. */
+  /** Called with each person token obtained for a resource. */
   onPersonToken?: (personToken: string, resource: string) => void
-  /** Called with an opaque AAuth-Access token received from a resource (two-party
-   * mode), including rolling-refresh replacements, so the caller can surface it
-   * for reuse. */
+  /** Called with each session token (AAuth-Access) a resource returns,
+   * including replacements, so the caller can surface it for reuse. */
   onOpaqueToken?: (opaqueToken: string) => void
-  /** Seed an opaque AAuth-Access token (two-party mode) to send on the first
-   * request to a resource — the reuse counterpart of `onOpaqueToken`. */
+  /** Seed a session token (AAuth-Access) to present at the first resource
+   * called — the reuse counterpart of `onOpaqueToken`. */
   opaqueToken?: string
-  onInteraction?: (url: string, code: string) => void
-  onClarification?: (question: string) => Promise<string>
+  /** Put the interaction in front of the person: `{url}?code={code}`. */
+  onInteraction?: (url: string, code: string) => void | Promise<void>
   onEvent?: OnEvent
   justification?: string
   loginHint?: string
   tenant?: string
   domainHint?: string
+  /**
+   * Sent to the PS in the token request bodies (default `['interaction']`),
+   * and as `AAuth-Capabilities` on resource requests when non-empty. `[]`
+   * tells the PS this agent cannot put a URL in front of anyone.
+   */
   capabilities?: Capability[]
   /**
    * The mission the agent is operating under — the base64url SHA-256 of the
-   * approved mission blob. Forwarded to the PS when a person token is
-   * requested; from there the PS stamps it into the person token, the resource
-   * copies it into the resource token, and the PS or AS copies it into the auth
-   * token. There is no `AAuth-Mission` header in -11; a mission only ever
-   * reaches a resource inside a token.
+   * approved mission blob. Sent on person token requests; the PS stamps it
+   * into the person token and the chain carries it from there.
    */
   missionS256?: string
   prompt?: string
-  /** Total consent-poll timeout in seconds (default 900) — see pollDeferred. */
+  /**
+   * Which of the person's connected upstream accounts the call is for (the
+   * AAuth `account` extension), at a resource that takes account
+   * authorization or binds an account into its auth tokens.
+   */
+  account?: string
+  /** Seconds to wait for each interaction or pending to settle (default 900). */
   maxPollDuration?: number
-}
-
-interface CachedToken {
-  authToken: string
-  expiresAt: number
-  authServer: string
-}
-
-interface CachedOpaque {
-  token: string
+  /** Where held tokens live. Defaults to memory, for the life of this fetch. */
+  tokens?: TokenStore
 }
 
 /**
- * Create a protocol-aware fetch that handles the full AAuth challenge-response flow.
- *
- * Wraps createSignedFetch with:
- * 1. 401 AAuth-Requirement challenge handling (token exchange + retry)
- * 2. 202 resource interaction (polling)
- * 3. Auth token caching by {resource origin, authServer}
+ * The flow stopped short of the resource's answer: the PS refused a token,
+ * the resource's authorization endpoint refused, or the requirement loop gave
+ * up. `status` and `body` are what the refusing party said (status 0 when no
+ * request was made).
+ */
+export class AAuthFetchError extends Error {
+  constructor(
+    readonly status: number,
+    readonly body: unknown,
+  ) {
+    super(describeFailure(status, body))
+    this.name = 'AAuthFetchError'
+  }
+}
+
+function describeFailure(status: number, body: unknown): string {
+  const b = body && typeof body === 'object' ? (body as Record<string, unknown>) : undefined
+  const error = typeof b?.error === 'string' ? b.error : undefined
+  const nested = b?.detail && typeof b.detail === 'object' ? (b.detail as Record<string, unknown>) : undefined
+  const text = [b?.detail, b?.error_description, nested?.detail, nested?.error_description, nested?.error].find(
+    (v): v is string => typeof v === 'string' && v.length > 0,
+  )
+  const what = error ? (text ? `${error}: ${text}` : error) : (text ?? (typeof body === 'string' && body ? body : undefined))
+  return `AAuth flow failed${status ? ` (${status})` : ''}${what ? `: ${what}` : ''}`
+}
+
+const OPENAPI_VOCABULARY = 'urn:aauth:vocabulary:openapi'
+const MCP_VOCABULARY = 'urn:aauth:vocabulary:mcp'
+const DEFAULT_MAX_POLL_SECONDS = 900
+/** Invocations per fetch: every interaction or pending waited out costs one. */
+const MAX_INVOCATIONS = 6
+
+/** What a resource's /.well-known/aauth-resource.json says, as far as a fetch needs it. */
+interface ResourceMetadata {
+  issuer?: string
+  access_mode?: string
+  authorization_endpoint?: string
+  interaction_endpoint?: string
+  connection?: ConnectionMetadata
+  account_description?: string
+  r3_vocabularies?: Record<string, string>
+}
+
+interface Discovered {
+  l1: AAuthResource
+  /** The resource-wide `access_mode`, when it declared one. */
+  accessMode?: string
+  vocabularies: Record<string, string>
+}
+
+/** The operation a request is, in a vocabulary the resource publishes. */
+interface Routed {
+  vocabulary: string
+  operationId: string
+  accessMode?: string
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v)
+
+/**
+ * Create a fetch that handles the AAuth flow for whatever it calls. Every
+ * request is signed; the response is the resource's own, unread, with its
+ * status and headers. When the flow cannot reach the resource's answer the
+ * returned promise rejects with an {@link AAuthFetchError}.
  */
 export function createAAuthFetch(options: AAuthFetchOptions): FetchLike {
-  const {
-    getKeyMaterial,
-    personServerUrl: configuredPersonServer,
-    personServerMetadata,
-    onMetadata,
-    onAuthToken,
-    onPersonToken,
-    onOpaqueToken,
-    opaqueToken: seedOpaqueToken,
-    onInteraction,
-    onClarification,
-    onEvent,
-    justification,
-    loginHint,
-    tenant,
-    domainHint,
-    capabilities,
-    missionS256,
-    prompt,
-    maxPollDuration,
-  } = options
+  const { onEvent } = options
+  const maxPollMs = (options.maxPollDuration ?? DEFAULT_MAX_POLL_SECONDS) * 1000
+  const backing = options.tokens ?? createMemoryTokenStore()
+  const tokens = observedStore(backing, options)
+  const resources = new Map<string, Promise<Discovered>>()
+  const vocabularyDocs = new Map<string, Promise<unknown>>()
+  const seededSessions = new Set<string>()
+  let psMeta: PSMetadata | undefined = options.personServerMetadata
+  let cachedNoted = false
+  let cfg: AAuthClientConfig | undefined
 
-  // Shared mutable holder for the latest signed-request capture. signed-fetch
-  // and the fetchWith* helpers populate `.latest` via onSigned; the next
-  // emitted :done event (here, in token-exchange, or in deferred) reads it.
-  // Wide explicit type so TS doesn't narrow `.latest` to never after we set
-  // it to undefined before an awaited call that mutates it via callback.
-  const sentTracker: { latest: CapturedSent | undefined } = { latest: undefined }
-  const onSigned = onEvent ? (sent: CapturedSent) => { sentTracker.latest = sent } : undefined
-
-  // Two flavours of signed fetch. Resource-facing requests sign the base
-  // components only — a resource states any extra it needs through
-  // `additional_signature_components`. PS/AS-facing requests additionally sign
-  // `content-digest` and `content-type` on any request with a body, which -11
-  // makes unconditional at those endpoints.
-  const signedFetch = createSignedFetch(getKeyMaterial, { capabilities, onSigned })
-  const psSignedFetch = createSignedFetch(getKeyMaterial, { capabilities, signBody: true, onSigned })
-
-  // The consent-flow options go on the person-token request too, not only on
-  // the auth-token exchange below: the PS reads `capabilities` from the body
-  // (AAuth-Capabilities is not used on PS endpoints) to know it may defer to
-  // the person, and `tenant`/`login_hint`/`domain_hint` narrow which account
-  // the binding is made for at first contact.
-  const personTokens: PersonTokenCache | undefined = configuredPersonServer
-    ? createPersonTokenCache({
-      signedFetch: psSignedFetch,
-      personServerUrl: configuredPersonServer,
-      personServerMetadata,
-      onMetadata,
-      onInteraction,
-      onClarification,
-      onEvent,
-      maxPollDuration,
-      getKeyMaterial,
-      sentTracker,
-      justification,
-      loginHint,
-      tenant,
-      domainHint,
-      capabilities,
-      prompt,
-    })
-    : undefined
-
-  const tokenCache = new Map<string, CachedToken>()
-  const opaqueCache = new Map<string, CachedOpaque>()
-
-  return async (url: string | URL, init?: RequestInit): Promise<Response> => {
-    const urlStr = typeof url === 'string' ? url : url.toString()
-    const resourceOrigin = new URL(urlStr).origin
-
-    // Send a resource token to the PS with the token the agent presented,
-    // cache the auth token, and retry the original request with it.
-    const exchangeAndRetry = async (resourceToken: string, presented: string): Promise<Response> => {
-      onEvent?.({
-        step: 'challenge_received',
-        phase: 'info',
-        requirement: 'auth-token',
-        resourceToken: decodeJwtPayloadSafe(resourceToken),
-      })
-      // The agent sends the resource token to its own auth server
-      const authServerUrl = configuredPersonServer
-      if (!authServerUrl) {
-        throw new Error('auth-token challenge received but no personServerUrl configured')
+  const resolvePS = async (psUrl: string): Promise<PSMetadata> => {
+    if (psMeta) {
+      if (options.personServerMetadata && !cachedNoted) {
+        cachedNoted = true
+        onEvent?.({ step: 'ps_metadata_cached', phase: 'info' })
       }
-
-      const result = await exchangeToken({
-        signedFetch: psSignedFetch,
-        authServerUrl,
-        authServerMetadata: personServerMetadata,
-        onMetadata,
-        resourceToken,
-        presentedToken: presented,
-        justification,
-        loginHint,
-        tenant,
-        domainHint,
-        capabilities,
-        prompt,
-        onInteraction,
-        onClarification,
-        onEvent,
-        maxPollDuration,
-        getKeyMaterial,
-        sentTracker,
-      })
-
-      // Cache the auth token
-      const key = cacheKey(resourceOrigin, authServerUrl)
-      tokenCache.set(key, {
-        authToken: result.authToken,
-        expiresAt: Date.now() + result.expiresIn * 1000,
-        authServer: authServerUrl,
-      })
-      // Surface it as a reusable credential (e.g. `fetch --with-token`).
-      onAuthToken?.(result.authToken, result.expiresIn)
-
-      // Retry with auth token
-      onEvent?.({
-        step: 'retry_with_auth_token',
-        phase: 'start',
-        url: urlStr,
-        auth_token: decodeJwtPayloadSafe(result.authToken),
-      })
-      const retryResponse = await fetchWithToken(
-        url, init, result.authToken, getKeyMaterial, onSigned,
-      )
-      const retryBody = onEvent ? await peekResponseBody(retryResponse) : undefined
-      onEvent?.({
-        step: 'retry_with_auth_token',
-        phase: 'done',
-        status: retryResponse.status,
-        request_headers: sentTracker.latest?.headers,
-        request_body: sentTracker.latest?.body,
-        response: {
-          headers: summarizeResponseHeaders(retryResponse.headers),
-          ...(retryBody !== undefined ? { body: retryBody } : {}),
-        },
-      })
-      cacheOpaqueToken(opaqueCache, resourceOrigin, retryResponse, onOpaqueToken)
-      return handleResourceInteraction(retryResponse, signedFetch, onInteraction, onClarification)
+      return psMeta
     }
-
-    // Seed a provided AAuth-Access token (two-party reuse) so the first request
-    // to this resource sends it. A token the resource later returns replaces it.
-    if (seedOpaqueToken && !opaqueCache.has(resourceOrigin)) {
-      opaqueCache.set(resourceOrigin, { token: seedOpaqueToken })
+    const url = `${psUrl.replace(/\/$/, '')}/.well-known/aauth-person.json`
+    onEvent?.({ step: 'ps_metadata_request', phase: 'start', url, method: 'GET' })
+    const res = await fetch(url, { headers: { accept: 'application/json' } })
+    await emitDone(onEvent, 'ps_metadata_request', res)
+    if (!res.ok) throw new AAuthFetchError(res.status, await safeBody(res))
+    const meta = (await res.json()) as PSMetadata
+    if (typeof meta?.auth_token_endpoint !== 'string') {
+      throw new AAuthFetchError(res.status, { error: 'invalid_metadata', detail: `${url} names no auth_token_endpoint` })
     }
+    psMeta = meta
+    options.onMetadata?.(meta as PersonServerMetadata)
+    return meta
+  }
 
-    // The token this agent has presented to the resource on this call — the
-    // person token, or a cached auth token on a step-up. A resource token the
-    // resource issues names it, and the agent hands it to the PS as
-    // presented_token (AAuth -11, issue #152).
-    let presentedToken: string | undefined
-
-    // Check cache for a valid auth token for this resource
-    const cached = findCachedToken(tokenCache, resourceOrigin)
-    if (cached) {
-      // Use cached auth token — sign with auth token instead of agent token
-      const response = await fetchWithToken(url, init, cached.authToken, getKeyMaterial, onSigned)
-      if (response.status !== 401) {
-        cacheOpaqueToken(opaqueCache, resourceOrigin, response, onOpaqueToken)
-        return handleResourceInteraction(response, signedFetch, onInteraction, onClarification)
-      }
-      // clock_skew: the resource's clock, not our token, is the problem. A
-      // fresh token carries the same skew, so keep what we have and let the
-      // caller see the 401 (§Expiry and the Refresh Margin).
-      if (isClockSkew(response)) return response
-      const stepUp = stepUpChallenge(response)
-      if (stepUp) {
-        // 401 requirement=auth-token on a request that carried a valid auth
-        // token: a step-up (more scope) or a per-call proposal. The resource
-        // token names the auth token we presented; present that to the PS.
-        presentedToken = cached.authToken
-        return await exchangeAndRetry(stepUp, presentedToken)
-      }
-      // Cached token rejected for another reason (expired, revoked) — drop it
-      // and start again from the person token.
-      tokenCache.delete(cacheKey(resourceOrigin, cached.authServer))
+  const configFor = async (getKeyMaterial: GetKeyMaterial): Promise<AAuthClientConfig> => {
+    const km = await getKeyMaterial()
+    if (km.signatureKey.type === 'hwk') {
+      throw new TypeError('createAAuthFetch needs an agent token: getKeyMaterial must return signatureKey type jwt or jkt-jwt')
     }
-
-    // Check cache for an opaque AAuth-Access token (two-party mode)
-    const cachedOpaque = opaqueCache.get(resourceOrigin)
-    if (cachedOpaque) {
-      const response = await fetchWithOpaqueToken(url, init, cachedOpaque.token, getKeyMaterial, onSigned)
-      if (response.status !== 401) {
-        cacheOpaqueToken(opaqueCache, resourceOrigin, response, onOpaqueToken)
-        return handleResourceInteraction(response, signedFetch, onInteraction, onClarification)
-      }
-      // Access token rejected — remove and proceed
-      opaqueCache.delete(resourceOrigin)
+    const agentToken = km.signatureKey.jwt
+    if (cfg && cfg.agentToken === agentToken && cfg.agentPrivateJwk === km.signingKey) return cfg
+    const psUrl = options.personServerUrl ?? agentTokenPs(agentToken) ?? ''
+    const psHints = {
+      ...(options.loginHint !== undefined ? { login_hint: options.loginHint } : {}),
+      ...(options.domainHint !== undefined ? { domain_hint: options.domainHint } : {}),
+      ...(options.tenant !== undefined ? { tenant: options.tenant } : {}),
+      ...(options.justification !== undefined ? { justification: options.justification } : {}),
+      ...(options.prompt !== undefined ? { prompt: options.prompt } : {}),
+      ...(options.capabilities !== undefined ? { capabilities: options.capabilities } : {}),
     }
-
-    // Send signed request (no auth token)
-    if (onEvent) {
-      const km = await getKeyMaterial()
-      onEvent({
-        step: 'signed_request',
-        phase: 'start',
-        url: urlStr,
-        method: (init?.method as string) ?? 'GET',
-        agent_token: decodeSignatureKey(km.signatureKey),
-      })
-    }
-    let response = await signedFetch(url, init)
-    const responseBody = onEvent ? await peekResponseBody(response) : undefined
-    onEvent?.({
-      step: 'signed_request',
-      phase: 'done',
-      status: response.status,
-      request_headers: sentTracker.latest?.headers,
-      request_body: sentTracker.latest?.body,
-      response: {
-        headers: summarizeResponseHeaders(response.headers),
-        ...(responseBody !== undefined ? { body: responseBody } : {}),
+    const next: AAuthClientConfig = {
+      psUrl,
+      agentPrivateJwk: km.signingKey as AgentSigningKey,
+      agentToken,
+      ...(options.missionS256 ? { missionS256: options.missionS256 } : {}),
+      psHints,
+      tokens,
+      psMetadata: resolvePS,
+      onAuthToken: (token) => {
+        const exp = decodeJwtPayloadSafe(token)?.exp
+        const expiresIn = typeof exp === 'number' ? Math.max(0, exp - Math.floor(Date.now() / 1000)) : 0
+        onEvent?.({ step: 'auth_token_received', phase: 'info', expiresIn, authToken: decodeJwtPayloadSafe(token) })
+        options.onAuthToken?.(token, expiresIn)
       },
-    })
+      ...(onEvent ? { httpsigFetch: narrated(onEvent, () => cfg, resources) } : {}),
+    }
+    cfg = next
+    return next
+  }
 
-    // 401 requirement=person-token: the resource wants the person's identity
-    // before it will serve or issue anything. Get one from the PS for this
-    // resource and retry with it in place of the agent token. An agent with no
-    // person server cannot satisfy this and returns the 401 to its caller.
-    if (response.status === 401 && personTokens) {
-      const requirementHeader = response.headers.get('aauth-requirement')
-      if (requirementHeader && parseRequirementHeader(requirementHeader).requirement === 'person-token') {
-        onEvent?.({ step: 'challenge_received', phase: 'info', requirement: 'person-token' })
-        const personToken = await personTokens.get(resourceOrigin, missionS256)
-        onPersonToken?.(personToken, resourceOrigin)
-        onEvent?.({
-          step: 'retry_with_person_token',
-          phase: 'start',
-          url: urlStr,
-          person_token: decodeJwtPayloadSafe(personToken),
-        })
-        response = await fetchWithToken(url, init, personToken, getKeyMaterial, onSigned)
-        presentedToken = personToken
-        const retryBody = onEvent ? await peekResponseBody(response) : undefined
-        onEvent?.({
-          step: 'retry_with_person_token',
-          phase: 'done',
-          status: response.status,
-          request_headers: sentTracker.latest?.headers,
-          request_body: sentTracker.latest?.body,
-          response: {
-            headers: summarizeResponseHeaders(response.headers),
-            ...(retryBody !== undefined ? { body: retryBody } : {}),
-          },
-        })
+  const discover = (origin: string): Promise<Discovered> => {
+    let found = resources.get(origin)
+    if (!found) {
+      found = discoverResource(origin, onEvent)
+      resources.set(origin, found)
+    }
+    return found
+  }
+
+  const vocabularyDoc = (url: string): Promise<unknown> => {
+    let doc = vocabularyDocs.get(url)
+    if (!doc) {
+      doc = loadVocabularyDoc(url, onEvent)
+      vocabularyDocs.set(url, doc)
+    }
+    return doc
+  }
+
+  return async (input: string | URL, init?: RequestInit): Promise<Response> => {
+    const url = new URL(typeof input === 'string' ? input : input.toString())
+    const c = await configFor(options.getKeyMaterial)
+    const { l1, accessMode: resourceMode, vocabularies } = await discover(url.origin)
+    const hasPS = agentTokenPs(c.agentToken) !== undefined
+
+    if (options.opaqueToken && !seededSessions.has(l1.issuer)) {
+      // A session token the caller already holds: presented on the first call
+      // (as if this fetch had been handed it), replaced by any the resource
+      // returns. Not reported back through onOpaqueToken.
+      seededSessions.add(l1.issuer)
+      const key: TokenKey = { kind: 'session', resource: l1.issuer }
+      if (!(await backing.get(key))) {
+        await backing.put({ ...key, value: options.opaqueToken, obtained_at: Math.floor(Date.now() / 1000) })
       }
     }
 
-    // 200: success — check for AAuth-Access token
-    if (response.status === 200) {
-      cacheOpaqueToken(opaqueCache, resourceOrigin, response, onOpaqueToken)
-      return response
+    const method = (init?.method ?? 'GET').toUpperCase()
+    const headers = requestHeaders(init?.headers, options.capabilities)
+    const body = requestBody(init?.body, headers)
+
+    const routed = await route(vocabularies, vocabularyDoc, url, method, body, l1, resourceMode)
+    const vocabulary = routed?.vocabulary ?? ''
+    const operationId = routed?.operationId ?? `${method} ${url.pathname}`
+    const entryFor = (id: string): Record<string, string> => (vocabulary === MCP_VOCABULARY ? { tool: id } : { operationId: id })
+
+    let accessMode = routed?.accessMode
+    let target = l1
+    if (accessMode === undefined) {
+      // Undeclared: open with what is held. The authorization endpoint is for
+      // declared operations; an undeclared call never declares one there.
+      accessMode = await heldMode(tokens, l1, { hasPS, vocabulary, entry: entryFor(operationId), missionS256: options.missionS256, account: options.account })
+      if (!l1.connection && l1.authorization_endpoint) {
+        target = { ...l1 }
+        delete target.authorization_endpoint
+      }
     }
 
-    // 401 with AAuth-Requirement challenge: token exchange flow
-    if (response.status === 401) {
-      const aauthHeader = response.headers.get('aauth-requirement')
-      if (!aauthHeader) {
-        return response // Not an AAuth challenge
-      }
-
-      const challenge = parseRequirementHeader(aauthHeader)
-
-      if (challenge.requirement === 'auth-token' && challenge.resourceToken) {
-        if (!presentedToken) {
-          // §Requirement Responses: a resource MUST NOT issue this challenge
-          // to a request that carried neither a person token nor an auth
-          // token — it has nothing to name in presented_jti. Nothing this
-          // agent can send would satisfy the PS, so say so.
-          throw new Error(
-            'auth-token challenge on a request that presented no person token or auth token; the resource must challenge with requirement=person-token first',
-          )
-        }
-        return await exchangeAndRetry(challenge.resourceToken, presentedToken)
-      }
-
-      // non-auth-token challenges (approval, clarification, claims) don't require token exchange
-      return response
-    }
-
-    // 202 with interaction: resource-level interaction (two-party mode)
-    const terminalResponse = await handleResourceInteraction(response, signedFetch, onInteraction, onClarification)
-    cacheOpaqueToken(opaqueCache, resourceOrigin, terminalResponse, onOpaqueToken)
-    return terminalResponse
-  }
-}
-
-/**
- * Handle 202 resource-level interaction by polling.
- */
-async function handleResourceInteraction(
-  response: Response,
-  signedFetch: FetchLike,
-  onInteraction?: (url: string, code: string) => void,
-  onClarification?: (question: string) => Promise<string>,
-): Promise<Response> {
-  if (response.status !== 202) {
-    return response
-  }
-
-  const locationUrl = response.headers.get('location')
-  if (!locationUrl) {
-    return response // No Location → return as-is
-  }
-
-  let interactionUrl: string | undefined
-  let interactionCode: string | undefined
-  const aauthHeader = response.headers.get('aauth-requirement')
-  if (aauthHeader) {
-    try {
-      const challenge = parseRequirementHeader(aauthHeader)
-      if (challenge.requirement === 'interaction' && challenge.url && challenge.code) {
-        interactionUrl = challenge.url
-        interactionCode = challenge.code
-      }
-    } catch {
-      // Not a valid AAuth-Requirement header — ignore
-    }
-  }
-
-  const result = await pollDeferred({
-    signedFetch,
-    locationUrl,
-    interactionUrl,
-    interactionCode,
-    onInteraction,
-    onClarification,
-  })
-
-  return result.response
-}
-
-/**
- * Send a signed request presenting `token` as the signature key — a person
- * token or an auth token, in place of the agent token. Both are presented the
- * same way (`Signature-Key: sig=jwt;jwt="…"`) and both carry the request's
- * signing key in `cnf.jwk`, so verification proceeds identically.
- */
-async function fetchWithToken(
-  url: string | URL,
-  init: RequestInit | undefined,
-  token: string,
-  getKeyMaterial: GetKeyMaterial,
-  onSigned?: (sent: CapturedSent) => void,
-): Promise<Response> {
-  const { signingKey } = await getKeyMaterial()
-  if (onSigned) {
-    const { response, sent } = await httpSigFetch(url, {
-      ...init,
-      signingKey,
-      signatureKey: { type: 'jwt', jwt: token },
-      returnSent: true,
-    })
-    onSigned(captureSentFromHttpsig(sent))
-    return response
-  }
-  return await httpSigFetch(url, {
-    ...init,
-    signingKey,
-    signatureKey: { type: 'jwt', jwt: token },
-  })
-}
-
-/**
- * Send a signed request with an opaque AAuth-Access token in the Authorization header.
- * The agent signs the request (including the authorization header) with its agent token.
- */
-async function fetchWithOpaqueToken(
-  url: string | URL,
-  init: RequestInit | undefined,
-  opaqueToken: string,
-  getKeyMaterial: GetKeyMaterial,
-  onSigned?: (sent: CapturedSent) => void,
-): Promise<Response> {
-  const { signingKey, signatureKey } = await getKeyMaterial()
-  const headers = new Headers(init?.headers)
-  // Spec (#aauth-access): the opaque token goes back under the "AAuth" auth
-  // scheme, and `authorization` MUST be in the signature's covered components so
-  // the token is bound to this signature — not replayable as a bearer token.
-  headers.set('authorization', `AAuth ${opaqueToken}`)
-  const base = init?.body != null ? DEFAULT_COMPONENTS_BODY : DEFAULT_COMPONENTS_GET
-  const components = [...base.filter((c) => c !== 'signature-key'), 'authorization', 'signature-key']
-  const httpSigKey = signatureKey.type === 'jkt-jwt'
-    ? { type: 'jwt' as const, jwt: signatureKey.jwt }
-    : signatureKey
-  if (onSigned) {
-    const { response, sent } = await httpSigFetch(url, {
-      ...init,
+    const op: PlannedOperation = {
+      operationId,
+      vocabulary,
+      method,
+      path: url.pathname,
+      ...(url.search.length > 1 ? { query: url.search.slice(1) } : {}),
       headers,
-      signingKey,
-      signatureKey: httpSigKey,
-      components,
-      returnSent: true,
+      ...(body !== undefined ? { body } : {}),
+      ...(accessMode !== undefined ? { accessMode } : {}),
+      entryFor,
+      ...(init?.signal ? { signal: init.signal } : {}),
+    }
+
+    return complete(c, target, op, {
+      ...(options.account ? { account: options.account } : {}),
+      maxPollMs,
+      onInteraction: options.onInteraction,
+      onEvent,
+      resolvePS: () => resolvePS(c.psUrl),
     })
-    onSigned(captureSentFromHttpsig(sent))
-    return response
-  }
-  return await httpSigFetch(url, {
-    ...init,
-    headers,
-    signingKey,
-    signatureKey: httpSigKey,
-    components,
-  })
-}
-
-/**
- * Cache an AAuth-Access token from a response if present, and surface it via
- * onOpaqueToken. A new AAuth-Access header replaces any previously cached token.
- */
-function cacheOpaqueToken(
-  cache: Map<string, CachedOpaque>,
-  resourceOrigin: string,
-  response: Response,
-  onOpaqueToken?: (opaqueToken: string) => void,
-): void {
-  const opaqueToken = response.headers.get('aauth-access')
-  if (opaqueToken) {
-    cache.set(resourceOrigin, { token: opaqueToken })
-    onOpaqueToken?.(opaqueToken)
   }
 }
 
-/** A 401 whose Signature-Error names clock_skew: wait, do not refresh. */
-function isClockSkew(response: Response): boolean {
-  const header = response.headers.get('signature-error') ?? ''
-  return /(^|[;,\s])error=clock_skew(\s|;|,|$)/.test(header)
+/**
+ * Drive one call to the resource's response: wait out each interaction and
+ * pending, keep what it delivered, and call again.
+ */
+async function complete(
+  cfg: AAuthClientConfig,
+  l1: AAuthResource,
+  op: PlannedOperation,
+  opts: {
+    account?: string
+    maxPollMs: number
+    onInteraction?: (url: string, code: string) => void | Promise<void>
+    onEvent?: OnEvent
+    resolvePS: () => Promise<PSMetadata>
+  },
+): Promise<Response> {
+  const poll = makeAgentPoll(cfg)
+  let authToken: string | undefined
+  for (let round = 0; round < MAX_INVOCATIONS; round++) {
+    const result: InvokeResult = await invokeOperation(cfg, l1, op, {
+      raw: true,
+      ...(opts.account ? { account: opts.account } : {}),
+      ...(authToken ? { authToken } : {}),
+    })
+    authToken = undefined
+    if (result.kind === 'result') {
+      if (result.response) return result.response
+      throw new AAuthFetchError(result.status, result.body)
+    }
+    if (result.kind === 'skipped') {
+      throw new AAuthFetchError(0, { error: 'access_mode_unsatisfiable', detail: result.reason })
+    }
+
+    let shown: string | undefined
+    const surface = async (url: string, code: string): Promise<void> => {
+      shown = code
+      opts.onEvent?.({ step: 'interaction_required', phase: 'info', url, code })
+      await opts.onInteraction?.(url, code)
+    }
+    const pollUrl = result.kind === 'interaction' ? result.interaction.pollUrl : result.pollUrl
+    if (result.kind === 'interaction') await surface(result.interaction.url, result.interaction.code)
+
+    // Poll until the pending settles. A PS that falls back from reaching the
+    // person itself to an interaction advertises a code on the poll: surface it
+    // and keep polling the same pending.
+    const deadline = Date.now() + opts.maxPollMs
+    let res: Response
+    for (;;) {
+      res = await pollUntilDone(poll, pollUrl, Math.max(0, deadline - Date.now()), undefined, (r) => advertisedCode(r) !== undefined && advertisedCode(r) !== shown)
+      const code = res.status === 202 ? advertisedCode(res) : undefined
+      if (code === undefined || code === shown || Date.now() >= deadline) break
+      const url = advertisedUrl(res) ?? (await opts.resolvePS().catch(() => undefined))?.interaction_endpoint
+      if (!url) break
+      await surface(url, code)
+    }
+    if (res.status === 202) {
+      throw new AAuthFetchError(202, {
+        error: 'timeout',
+        detail: `nothing settled at ${pollUrl} within ${Math.round(opts.maxPollMs / 1000)}s`,
+      })
+    }
+    const settledBody = await safeBody(res)
+    if (!res.ok) {
+      opts.onEvent?.({ step: 'consent_resolved', phase: 'info', status: res.status })
+      throw new AAuthFetchError(res.status, settledBody)
+    }
+    const access = res.headers.get('aauth-access')
+    const adopted = await adoptSettled(cfg, l1, { body: settledBody, ...(access ? { access } : {}) })
+    authToken = adopted.authToken
+  }
+  throw new AAuthFetchError(0, { error: 'interaction_loop', detail: `still waiting on the person after ${MAX_INVOCATIONS} rounds` })
 }
 
-/**
- * The resource token from a `requirement=auth-token` challenge, when the
- * request that drew it carried a valid auth token — a step-up or per-call
- * proposal. Undefined for any other 401.
- */
-function stepUpChallenge(response: Response): string | undefined {
-  const header = response.headers.get('aauth-requirement')
+function parsedRequirement(res: Response): { requirement?: string; code?: string; url?: string } | undefined {
+  const header = res.headers.get('aauth-requirement')
   if (!header) return undefined
   try {
-    const challenge = parseRequirementHeader(header)
-    if (challenge.requirement === 'auth-token' && challenge.resourceToken) return challenge.resourceToken
+    return parseRequirementHeader(header) as { requirement?: string; code?: string; url?: string }
   } catch {
-    // not a parseable challenge
+    return undefined
   }
+}
+
+function advertisedCode(res: Response): string | undefined {
+  const r = parsedRequirement(res)
+  return r?.requirement === 'interaction' && r.code ? r.code : undefined
+}
+
+function advertisedUrl(res: Response): string | undefined {
+  const r = parsedRequirement(res)
+  return r?.requirement === 'interaction' && r.url ? r.url : undefined
+}
+
+/**
+ * The opening access mode for an undeclared call: what is held for the
+ * resource. A held auth token is presented when it grants the call (one with
+ * no R3 grant is presented and the resource decides); a held person token
+ * next; a session token last. Nothing held: undefined, the agent token.
+ */
+async function heldMode(
+  tokens: TokenStore,
+  l1: AAuthResource,
+  r: { hasPS: boolean; vocabulary: string; entry: Record<string, string>; missionS256?: string; account?: string },
+): Promise<string | undefined> {
+  const live = (rec: TokenRecord | undefined): rec is TokenRecord => rec !== undefined && isLive(rec)
+  const mission = r.missionS256 ? { mission_s256: r.missionS256 } : {}
+  if (r.hasPS && !l1.connection) {
+    const auth = await tokens.get({ kind: 'auth', resource: l1.issuer, ...(r.account ? { account: r.account } : {}), ...mission })
+    if (live(auth) && grantsOperation(auth, r.vocabulary, r.entry)) return 'auth-token'
+    if (live(await tokens.get({ kind: 'person', resource: l1.issuer, ...mission }))) return 'person-token'
+  }
+  if (live(await tokens.get({ kind: 'session', resource: l1.issuer }))) return 'session-token'
   return undefined
 }
 
-function cacheKey(resourceOrigin: string, authServer: string): string {
-  return `${resourceOrigin}|${authServer}`
+// ── The request ──
+
+function requestHeaders(init: HeadersInit | undefined, capabilities: Capability[] | undefined): Record<string, string> {
+  const out: Record<string, string> = {}
+  new Headers(init).forEach((value, key) => {
+    out[key] = value
+  })
+  if (capabilities?.length && out['aauth-capabilities'] === undefined) {
+    out['aauth-capabilities'] = buildCapabilitiesHeader(capabilities)
+  }
+  return out
 }
 
-function findCachedToken(cache: Map<string, CachedToken>, resourceOrigin: string): CachedToken | undefined {
-  for (const [key, cached] of cache) {
-    if (key.startsWith(`${resourceOrigin}|`)) {
-      // Check if still valid (with 60s buffer)
-      if (cached.expiresAt > Date.now() + 60_000) {
-        return cached
-      }
-      // Expired — remove
-      cache.delete(key)
+function requestBody(body: RequestInit['body'] | undefined, headers: Record<string, string>): string | undefined {
+  if (body === undefined || body === null) return undefined
+  if (typeof body === 'string') return body
+  if (body instanceof URLSearchParams) {
+    headers['content-type'] ??= 'application/x-www-form-urlencoded;charset=UTF-8'
+    return body.toString()
+  }
+  // A per-call retry presents exactly the body the proposal was approved for,
+  // and the content digest covers it: the body has to be a string to be sent
+  // more than once.
+  throw new TypeError('createAAuthFetch sends string or URLSearchParams bodies')
+}
+
+// ── Discovery ──
+
+async function discoverResource(origin: string, onEvent: OnEvent | undefined): Promise<Discovered> {
+  const bare: Discovered = { l1: { resource: new URL(origin).host, origin, issuer: origin }, vocabularies: {} }
+  const url = `${origin}/.well-known/aauth-resource.json`
+  let meta: ResourceMetadata
+  try {
+    onEvent?.({ step: 'resource_metadata_request', phase: 'start', url, method: 'GET' })
+    const res = await fetch(url, { redirect: 'manual', headers: { accept: 'application/json' } })
+    await emitDone(onEvent, 'resource_metadata_request', res)
+    if (!res.ok) return bare
+    meta = (await res.json()) as ResourceMetadata
+  } catch {
+    // No metadata (or none readable): the requirement loop still works.
+    return bare
+  }
+  if (!isRecord(meta) || typeof meta.issuer !== 'string' || meta.issuer.replace(/\/+$/, '') !== origin) return bare
+  const l1: AAuthResource = {
+    resource: new URL(origin).host,
+    origin,
+    issuer: origin,
+    ...(typeof meta.authorization_endpoint === 'string' ? { authorization_endpoint: meta.authorization_endpoint } : {}),
+    ...(typeof meta.interaction_endpoint === 'string' ? { interaction_endpoint: meta.interaction_endpoint } : {}),
+    ...(isRecord(meta.connection) && typeof meta.connection.endpoint === 'string' ? { connection: meta.connection as unknown as ConnectionMetadata } : {}),
+    ...(typeof meta.account_description === 'string' && meta.account_description ? { account_description: meta.account_description } : {}),
+  }
+  const vocabularies: Record<string, string> = {}
+  if (isRecord(meta.r3_vocabularies)) {
+    for (const [uri, doc] of Object.entries(meta.r3_vocabularies)) {
+      if (typeof doc === 'string' && doc) vocabularies[uri] = new URL(doc, origin).toString()
+    }
+  }
+  return { l1, ...(typeof meta.access_mode === 'string' ? { accessMode: meta.access_mode } : {}), vocabularies }
+}
+
+async function loadVocabularyDoc(url: string, onEvent: OnEvent | undefined): Promise<unknown> {
+  try {
+    onEvent?.({ step: 'vocabulary_request', phase: 'start', url, method: 'GET' })
+    const res = await fetch(url, { headers: { accept: 'application/json' } })
+    await emitDone(onEvent, 'vocabulary_request', res)
+    return res.ok ? await res.json() : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** Which operation the request is, in a vocabulary the resource publishes. */
+async function route(
+  vocabularies: Record<string, string>,
+  load: (url: string) => Promise<unknown>,
+  url: URL,
+  method: string,
+  body: string | undefined,
+  l1: AAuthResource,
+  resourceMode: string | undefined,
+): Promise<Routed | undefined> {
+  const mcp = vocabularies[MCP_VOCABULARY]
+  if (mcp && method === 'POST' && sameEndpoint(mcp, url)) {
+    const tool = toolCalled(body)
+    // Tool annotations arrive in tools/list, which this fetch does not read:
+    // the resource-wide access_mode applies.
+    if (tool) return { vocabulary: MCP_VOCABULARY, operationId: tool, ...(resourceMode !== undefined ? { accessMode: resourceMode } : {}) }
+    return undefined
+  }
+  const openapi = vocabularies[OPENAPI_VOCABULARY]
+  if (openapi) {
+    const found = routeOpenAPI(await load(openapi), method, url)
+    if (found) {
+      // @aauth/proxy's rule: an operation's own annotation, else the
+      // resource's access_mode, else auth-token where the resource publishes
+      // an authorization endpoint (the only thing one is for).
+      const accessMode = found.accessMode ?? resourceMode ?? (l1.authorization_endpoint ? 'auth-token' : undefined)
+      return { vocabulary: OPENAPI_VOCABULARY, operationId: found.operationId, ...(accessMode !== undefined ? { accessMode } : {}) }
     }
   }
   return undefined
+}
+
+function sameEndpoint(doc: string, url: URL): boolean {
+  try {
+    const d = new URL(doc)
+    return d.origin === url.origin && d.pathname.replace(/\/+$/, '') === url.pathname.replace(/\/+$/, '')
+  } catch {
+    return false
+  }
+}
+
+function toolCalled(body: string | undefined): string | undefined {
+  if (!body) return undefined
+  try {
+    const msg = JSON.parse(body) as { method?: unknown; params?: { name?: unknown } }
+    return msg.method === 'tools/call' && typeof msg.params?.name === 'string' ? msg.params.name : undefined
+  } catch {
+    return undefined
+  }
+}
+
+const HTTP_METHODS = new Set(['get', 'put', 'post', 'delete', 'options', 'head', 'patch', 'trace'])
+
+/**
+ * The OpenAPI operation for a method and path: the literal match when there
+ * is one, else the template with the fewest parameters. Paths are relative
+ * to the first server's path when it names one on this origin.
+ */
+export function routeOpenAPI(doc: unknown, method: string, url: URL): { operationId: string; accessMode?: string } | undefined {
+  if (!isRecord(doc) || !isRecord(doc.paths)) return undefined
+  const m = method.toLowerCase()
+  if (!HTTP_METHODS.has(m)) return undefined
+  let path = url.pathname
+  const base = serverBasePath(doc, url.origin)
+  if (base) {
+    if (path !== base && !path.startsWith(`${base}/`)) return undefined
+    path = path.slice(base.length) || '/'
+  }
+  let best: { operationId: string; accessMode?: string; params: number } | undefined
+  for (const [template, item] of Object.entries(doc.paths)) {
+    if (!isRecord(item)) continue
+    const operation = item[m]
+    if (!isRecord(operation) || typeof operation.operationId !== 'string') continue
+    const params = matchTemplate(template, path)
+    if (params === undefined || (best && best.params <= params)) continue
+    const mode = operation['x-aauth-access-mode']
+    best = { operationId: operation.operationId, ...(typeof mode === 'string' ? { accessMode: mode } : {}), params }
+  }
+  if (!best) return undefined
+  return { operationId: best.operationId, ...(best.accessMode !== undefined ? { accessMode: best.accessMode } : {}) }
+}
+
+function serverBasePath(doc: Record<string, unknown>, origin: string): string {
+  const servers = doc.servers
+  const first = Array.isArray(servers) && isRecord(servers[0]) ? servers[0].url : undefined
+  if (typeof first !== 'string' || first.includes('{')) return ''
+  try {
+    const u = new URL(first, origin)
+    return u.origin === origin ? u.pathname.replace(/\/+$/, '') : ''
+  } catch {
+    return ''
+  }
+}
+
+/** The number of template parameters when `path` matches `template`; undefined otherwise. */
+function matchTemplate(template: string, path: string): number | undefined {
+  const t = template.split('/')
+  const p = path.split('/')
+  if (t.length !== p.length) return undefined
+  let params = 0
+  for (let i = 0; i < t.length; i++) {
+    if (!t[i].includes('{')) {
+      if (t[i] !== p[i]) return undefined
+      continue
+    }
+    const pattern = new RegExp(`^${t[i].split(/\{[^}]+\}/).map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('[^/]+')}$`)
+    let segment: string
+    try {
+      segment = decodeURIComponent(p[i])
+    } catch {
+      segment = p[i]
+    }
+    if (!pattern.test(p[i]) && !pattern.test(segment)) return undefined
+    params += (t[i].match(/\{[^}]+\}/g) ?? []).length
+  }
+  return params
+}
+
+// ── Token callbacks ──
+
+/** The store, reporting each person token and session token kept. */
+function observedStore(store: TokenStore, options: AAuthFetchOptions): TokenStore {
+  const { onPersonToken, onOpaqueToken, onEvent } = options
+  if (!onPersonToken && !onOpaqueToken && !onEvent) return store
+  return {
+    ...store,
+    get: (key) => store.get(key),
+    update: (key, jti, patch) => store.update(key, jti, patch),
+    drop: (key, jti) => store.drop(key, jti),
+    list: () => store.list(),
+    flush: () => store.flush(),
+    ...(store.acquire ? { acquire: (key: TokenKey) => store.acquire!(key) } : {}),
+    ...(store.release ? { release: (key: TokenKey, lease: string) => store.release!(key, lease) } : {}),
+    put: async (rec) => {
+      const before = await store.get(rec)
+      await store.put(rec)
+      if (before?.value === rec.value) return
+      if (rec.kind === 'person' && rec.resource) {
+        onEvent?.({
+          step: 'person_token_received',
+          phase: 'info',
+          ...(rec.exp !== undefined ? { expiresIn: rec.exp - rec.obtained_at } : {}),
+          personToken: decodeJwtPayloadSafe(rec.value),
+        })
+        onPersonToken?.(rec.value, rec.resource)
+      }
+      if (rec.kind === 'session') onOpaqueToken?.(rec.value)
+    },
+  }
+}
+
+// ── onEvent ──
+
+async function emitDone(onEvent: OnEvent | undefined, step: string, res: Response): Promise<void> {
+  if (!onEvent) return
+  const body = await peekResponseBody(res)
+  onEvent({
+    step,
+    phase: 'done',
+    status: res.status,
+    response: { headers: summarizeResponseHeaders(res.headers), ...(body !== undefined ? { body } : {}) },
+  })
+}
+
+type HttpsigFetch = typeof httpsigFetch
+type HttpsigOptions = Parameters<HttpsigFetch>[1]
+
+/** The token typ a request presents in Signature-Key. */
+function presented(options: HttpsigOptions): { typ?: string; jwt?: string } {
+  const key = (options as { signatureKey?: { type?: string; jwt?: string } }).signatureKey
+  if (!key?.jwt) return {}
+  try {
+    const typ = decodeJwtHeader(key.jwt).typ
+    return { ...(typeof typ === 'string' ? { typ } : {}), jwt: key.jwt }
+  } catch {
+    return { jwt: key.jwt }
+  }
+}
+
+function headerOf(options: HttpsigOptions, name: string): string | undefined {
+  const h = (options as { headers?: Record<string, string> }).headers
+  if (!h) return undefined
+  for (const [k, v] of Object.entries(h)) if (k.toLowerCase() === name) return v
+  return undefined
+}
+
+/**
+ * The step a signed request narrates as, in the vocabulary @aauth/fetch
+ * renders (`--explain`, `--debug`).
+ */
+function stepOf(url: string, options: HttpsigOptions, cfg: AAuthClientConfig | undefined, resources: Map<string, Promise<Discovered>>, authorizationEndpoints: Set<string>): string {
+  const method = ((options as { method?: string }).method ?? 'GET').toUpperCase()
+  // The client polls a pending with `Prefer: wait=`; nothing else it sends does.
+  if (method === 'GET' && headerOf(options, 'prefer') !== undefined) return 'consent_poll'
+  let origin: string | undefined
+  try {
+    origin = new URL(url).origin
+  } catch {
+    return 'signed_request'
+  }
+  let psOrigin: string | undefined
+  try {
+    psOrigin = cfg?.psUrl ? new URL(cfg.psUrl).origin : undefined
+  } catch {
+    psOrigin = undefined
+  }
+  if (origin === psOrigin) {
+    const body = (options as { body?: unknown }).body
+    return typeof body === 'string' && body.includes('"resource_token"') ? 'ps_token_request' : 'ps_person_token_request'
+  }
+  if (authorizationEndpoints.has(url.split('?')[0])) return method === 'POST' ? 'r3_authorize_request' : 'connections_request'
+  if (!resources.has(origin)) return 'signed_request'
+  const { typ } = presented(options)
+  if (typ === TOKEN_TYP.person) return 'retry_with_person_token'
+  if (typ === TOKEN_TYP.auth) return 'retry_with_auth_token'
+  return 'signed_request'
+}
+
+/** httpsig's fetch, emitting a start and done event for every request it signs. */
+function narrated(onEvent: OnEvent, cfg: () => AAuthClientConfig | undefined, resources: Map<string, Promise<Discovered>>): HttpsigFetch {
+  const authorizationEndpoints = new Set<string>()
+  const noteEndpoints = async () => {
+    for (const d of resources.values()) {
+      const { l1 } = await d.catch(() => ({ l1: undefined }))
+      if (l1?.authorization_endpoint) authorizationEndpoints.add(l1.authorization_endpoint.split('?')[0])
+      if (l1?.connection?.endpoint) authorizationEndpoints.add(l1.connection.endpoint.split('?')[0])
+    }
+  }
+  const wrapped = async (input: Parameters<HttpsigFetch>[0], options: HttpsigOptions) => {
+    const url = input.toString()
+    await noteEndpoints()
+    const step = stepOf(url, options, cfg(), resources, authorizationEndpoints)
+    const method = ((options as { method?: string }).method ?? 'GET').toUpperCase()
+    const { typ, jwt } = presented(options)
+    const token = jwt ? decodeJwtPayloadSafe(jwt) : undefined
+    const tokenField =
+      typ === TOKEN_TYP.person ? { person_token: token } : typ === TOKEN_TYP.auth ? { auth_token: token } : { agent_token: token }
+    onEvent({ step, phase: 'start', url, method, ...tokenField })
+    const wantSent = (options as { returnSent?: boolean }).returnSent === true
+    const out = (await httpsigFetch(input, { ...options, returnSent: true } as HttpsigOptions & { returnSent: true })) as unknown as {
+      response: Response
+      sent: Parameters<typeof captureSentFromHttpsig>[0]
+    }
+    const sent = captureSentFromHttpsig(out.sent)
+    const body = await peekResponseBody(out.response)
+    onEvent({
+      step,
+      phase: 'done',
+      status: out.response.status,
+      request_headers: sent.headers,
+      ...(sent.body !== undefined ? { request_body: sent.body } : {}),
+      response: { headers: summarizeResponseHeaders(out.response.headers), ...(body !== undefined ? { body } : {}) },
+    })
+    const requirement = parsedRequirement(out.response) as { requirement?: string; resourceToken?: string } | undefined
+    if (requirement?.requirement && step !== 'ps_token_request' && step !== 'ps_person_token_request' && step !== 'consent_poll') {
+      onEvent({
+        step: 'challenge_received',
+        phase: 'info',
+        requirement: requirement.requirement,
+        ...(requirement.resourceToken ? { resourceToken: decodeJwtPayloadSafe(requirement.resourceToken) } : {}),
+      })
+    }
+    return wantSent ? out : out.response
+  }
+  return wrapped as unknown as HttpsigFetch
 }

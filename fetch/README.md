@@ -122,7 +122,9 @@ Authorize (with the `authorize` command):
                               appear in the resource's vocabulary
   --scope <scope>             Requested scopes
   --account <account>         Upstream account at the resource to bind the
-                              authorization to (e.g. a Google email)
+                              authorization to (e.g. a Google email). Also
+                              honoured by a plain fetch, at a resource that
+                              takes account authorization
 
 Person server (passed during consent) / consent handling:
   --login-hint / --domain-hint / --tenant / --justification

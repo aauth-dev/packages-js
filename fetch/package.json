@@ -1,6 +1,6 @@
 {
   "name": "@aauth/fetch",
-  "version": "4.0.1",
+  "version": "4.1.0",
   "description": "CLI for making AAuth-authenticated HTTP requests",
   "type": "module",
   "bin": {
@@ -15,7 +15,7 @@
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "@aauth/agent": "^4.0.0",
+    "@aauth/agent": "^5.0.0",
     "@aauth/local-keys": "^2.1.0",
     "@aauth/protocol": "^2.0.0",
     "open": "^11.0.0",
