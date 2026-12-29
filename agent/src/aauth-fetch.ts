@@ -321,7 +321,7 @@ async function complete(
     resolvePS: () => Promise<PSMetadata>
   },
 ): Promise<Response> {
-  const poll = makeAgentPoll(cfg)
+  const agentPoll = makeAgentPoll(cfg)
   let authToken: string | undefined
   let sessionToken: string | undefined
   for (let round = 0; round < MAX_INVOCATIONS; round++) {
@@ -348,6 +348,7 @@ async function complete(
       await opts.onInteraction?.(url, code)
     }
     const pollUrl = result.kind === 'interaction' ? result.interaction.pollUrl : result.pollUrl
+    const poll = (result.kind === 'interaction' && result.poll) || agentPoll
     if (result.kind === 'interaction') await surface(result.interaction.url, result.interaction.code)
 
     // Poll until the pending settles. A PS that falls back from reaching the

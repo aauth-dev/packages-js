@@ -381,6 +381,24 @@ describe('createAAuthFetch', () => {
       expect(await res.json()).toEqual({ ok: true })
       expect(onInteraction).toHaveBeenCalledTimes(1)
     })
+
+    it('polls with the credential the request presented', async () => {
+      const personToken = jwt('aa-person+jwt', { aud: RES })
+      let approved = false
+      handle = (c) => {
+        if (c.url === `${PS}/person`) return json(200, { person_token: personToken, expires_in: 3600 })
+        if (c.typ !== 'aa-person+jwt') return json(401, {}, isPoll(c) ? {} : { 'aauth-requirement': 'requirement=person-token' })
+        if (isPoll(c)) {
+          approved = true
+          return json(200, { status: 'authorized' })
+        }
+        return approved ? json(200, { ok: true }) : held(1)
+      }
+      const fetch = createAAuthFetch({ getKeyMaterial: async () => keyMaterial(), personServerUrl: PS })
+      const res = await fetch(`${RES}/me`)
+      expect(await res.json()).toEqual({ ok: true })
+      expect(calls.filter(isPoll).map((c) => c.jwt)).toEqual([personToken])
+    })
   })
 
   describe('declared operations (OpenAPI vocabulary)', () => {

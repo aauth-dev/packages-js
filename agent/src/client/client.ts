@@ -227,7 +227,12 @@ export interface Interaction {
 
 export type InvokeResult =
   | { kind: 'result'; status: number; body: unknown; budget?: BudgetStatus; response?: Response }
-  | { kind: 'interaction'; interaction: Interaction }
+  /**
+   * `poll` is set when the 202 is the resource's own: it polls with the
+   * credential the request presented (protocol §Pending URL Security). A PS
+   * pending has none, and is polled with the agent token (`makeAgentPoll`).
+   */
+  | { kind: 'interaction'; interaction: Interaction; poll?: (url: string) => Promise<Response> }
   /**
    * The PS is reaching the person by its own channels (`requirement=approval`)
    * and had not answered within the in-call wait. The caller keeps `pollUrl`
@@ -314,9 +319,12 @@ function signWith(cfg: AAuthClientConfig, cred: Credential, opts: { psOrAs?: boo
 
 type SignedFetch = ReturnType<typeof signWith>
 
+function makePoll(cfg: AAuthClientConfig, cred: Credential): (url: string) => Promise<Response> {
+  return (url: string) => signWith(cfg, cred)(url, { method: 'GET', headers: { Prefer: 'wait=20' } })
+}
+
 export function makeAgentPoll(cfg: AAuthClientConfig): (url: string) => Promise<Response> {
-  return (url: string) =>
-    signWith(cfg, { kind: 'agent' })(url, { method: 'GET', headers: { Prefer: 'wait=20' } })
+  return makePoll(cfg, { kind: 'agent' })
 }
 
 // ── AAuth-Requirement ──
@@ -1792,7 +1800,7 @@ export async function invokeOperation(
         // the interactions it is told about inside a resource token.
         const interaction = interactionFrom(res, l1.interaction_endpoint)
         if (!interaction) return resultOf(res)
-        return { kind: 'interaction', interaction }
+        return { kind: 'interaction', interaction, poll: makePoll(cfg, cred) }
       }
 
       default:
@@ -1852,7 +1860,7 @@ export async function completeInvocation(
       continue
     }
     await onInteraction(result.interaction.url, result.interaction.code)
-    const completed = await pollUntilDone(poll, result.interaction.pollUrl, pollTimeoutMs, onPoll)
+    const completed = await pollUntilDone(result.poll ?? poll, result.interaction.pollUrl, pollTimeoutMs, onPoll)
     // A resource-managed consent settles with the session token on the poll
     // (AAuth-Access); keep it and have the retry present it.
     const sessionToken = completed.headers.get('aauth-access')

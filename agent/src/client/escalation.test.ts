@@ -27,7 +27,7 @@ const { mockSignedFetch, mockRouteOperation, mockListOperations } = vi.hoisted((
 }))
 vi.mock('@hellocoop/httpsig', () => ({ fetch: mockSignedFetch }))
 
-const { invokeOperation, invokeOperationComplete, listTokens, createMemoryTokenStore } = await import('../index.js')
+const { completeInvocation, invokeOperation, invokeOperationComplete, listTokens, createMemoryTokenStore } = await import('../index.js')
 
 async function invokeAtResource(
   cfg: ProxyConfig,
@@ -615,5 +615,30 @@ describe('invokeOperationComplete', () => {
 
     expect(done).toEqual({ status: 200, body: { ok: true } })
     expect(mockSignedFetch.mock.calls[2][1].headers?.authorization).toBe('AAuth sess_abc')
+  })
+})
+
+describe('completeInvocation', () => {
+  it("polls a resource's own 202 with the credential the request presented", async () => {
+    mockPSWellKnown()
+    routeTo('person-token')
+    mockSignedFetch
+      .mockResolvedValueOnce(makeResponse(200, { person_token: 'pt_1' }))
+      .mockResolvedValueOnce(
+        makeResponse(202, { status: 'pending' }, {
+          location: 'https://res.example/pending/1',
+          'aauth-requirement': 'requirement=interaction; url="https://res.example/approve"; code="C-1"',
+        }),
+      )
+      .mockResolvedValueOnce(makeResponse(200, { status: 'authorized' }))
+      .mockResolvedValueOnce(makeResponse(200, { ok: true }))
+
+    const cfg = config()
+    const done = await completeInvocation(cfg, l1(), () => invokeAtResource(cfg, l1(), 'whoami'), vi.fn())
+
+    expect(done).toEqual({ status: 200, body: { ok: true } })
+    const [pollUrl, poll] = mockSignedFetch.mock.calls[2]
+    expect(pollUrl).toBe('https://res.example/pending/1')
+    expect(poll.signatureKey.jwt).toBe('pt_1')
   })
 })
