@@ -105,6 +105,7 @@ export async function discoverJwks(options: DiscoverOptions): Promise<JSONWebKey
     throw new AAuthTokenError(
       'metadata_fetch_failed',
       `Failed to fetch metadata from ${metadataUrl}: ${(err as Error).message}`,
+      { cause: err },
     )
   }
 
@@ -124,6 +125,7 @@ export async function discoverJwks(options: DiscoverOptions): Promise<JSONWebKey
     throw new AAuthTokenError(
       code,
       `Failed to fetch JWKS from ${String(metadata.jwks_uri)}: ${(err as Error).message}`,
+      { cause: err },
     )
   }
 
