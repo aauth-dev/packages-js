@@ -321,15 +321,18 @@ async function complete(
     resolvePS: () => Promise<PSMetadata>
   },
 ): Promise<Response> {
-  const poll = makeAgentPoll(cfg)
+  const agentPoll = makeAgentPoll(cfg)
   let authToken: string | undefined
+  let sessionToken: string | undefined
   for (let round = 0; round < MAX_INVOCATIONS; round++) {
     const result: InvokeResult = await invokeOperation(cfg, l1, op, {
       raw: true,
       ...(opts.account ? { account: opts.account } : {}),
       ...(authToken ? { authToken } : {}),
+      ...(sessionToken ? { sessionToken } : {}),
     })
     authToken = undefined
+    sessionToken = undefined
     if (result.kind === 'result') {
       if (result.response) return result.response
       throw new AAuthFetchError(result.status, result.body)
@@ -345,6 +348,7 @@ async function complete(
       await opts.onInteraction?.(url, code)
     }
     const pollUrl = result.kind === 'interaction' ? result.interaction.pollUrl : result.pollUrl
+    const poll = (result.kind === 'interaction' && result.poll) || agentPoll
     if (result.kind === 'interaction') await surface(result.interaction.url, result.interaction.code)
 
     // Poll until the pending settles. A PS that falls back from reaching the
@@ -371,9 +375,10 @@ async function complete(
       opts.onEvent?.({ step: 'consent_resolved', phase: 'info', status: res.status })
       throw new AAuthFetchError(res.status, settledBody)
     }
-    const access = res.headers.get('aauth-access')
+    const access = res.headers.get('aauth-access') ?? undefined
     const adopted = await adoptSettled(cfg, l1, { body: settledBody, ...(access ? { access } : {}) })
     authToken = adopted.authToken
+    sessionToken = access
   }
   throw new AAuthFetchError(0, { error: 'interaction_loop', detail: `still waiting on the person after ${MAX_INVOCATIONS} rounds` })
 }
