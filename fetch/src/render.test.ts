@@ -152,10 +152,10 @@ describe('makeExplainRenderer', () => {
       ['request', 'agent_token_request', 'Call the resource with your agent token.'],
       ['response', 'agent_token_request', 'The resource requires a person-issued auth token — this begins the three-party flow (agent ↔ person server ↔ resource). The `AAuth-Requirement` header carries a resource token, issued against the person token the resource verified: the agent presents it to the person server `auth_token_endpoint` to get authorized.'],
       ['info', 'requirement_parsed', 'Parsed `AAuth-Requirement` — must exchange the resource token for an auth token at the person server `auth_token_endpoint`.'],
-      ['request', 'auth_token_endpoint', 'POST the resource token to the person server `auth_token_endpoint` (renamed from `token_endpoint` in AAuth -11) to mint an auth token. `Prefer: wait=45` long-polls — the server may hold the connection up to 45s before returning.'],
+      ['request', 'auth_token_endpoint', 'POST the resource token to the person server `auth_token_endpoint` (renamed from `token_endpoint` in AAuth -11) to mint an auth token. If the person has to decide, the server answers 202 with a pending URL to poll.'],
       ['response', 'auth_token_endpoint', 'User interaction required before the auth token is issued (`AAuth-Requirement: requirement=interaction`) — the person must approve in a browser; the agent polls the pending `location` until they do.'],
       ['info', 'interaction_required', 'Direct the person to the approval URL — show them the QR or open the link.'],
-      ['request', 'consent_poll', 'Poll the pending URL — checking whether the person has acted. `Prefer: wait=45` long-polls so the response returns immediately on consent rather than burning round-trips.'],
+      ['request', 'consent_poll', 'Poll the pending URL — checking whether the person has acted. `Prefer: wait=` long-polls so the response returns as soon as they do rather than burning round-trips.'],
       ['response', 'consent_poll', 'The person approved — the body carries the freshly issued auth token, bound (`cnf`) to the same ephemeral key the agent has been signing with.'],
       ['request', 'auth_token_request', 'Call the resource — `Signature-Key` now carries the person-issued auth token, not the agent token.'],
       ['response', 'auth_token_request', 'The resource verified the person-issued auth token — it now knows who is calling (`agent`) and on whose behalf (`sub`, plus claims the person server vouched for).'],
@@ -175,7 +175,7 @@ describe('makeExplainRenderer', () => {
   // The PS person-token hop is registered under both the agent package's internal
   // step name and the endpoint-shaped spelling, so neither falls through unlabelled.
   it('narrates the person-token hop under either internal step name', () => {
-    for (const step of ['person_token_request', 'person_token_endpoint']) {
+    for (const step of ['person_token_request', 'ps_person_token_request', 'person_token_endpoint']) {
       const objs = collect([
         { step, phase: 'start', url: 'https://ps/person-token', method: 'POST' },
         { step, phase: 'done', status: 202 },
@@ -242,7 +242,7 @@ describe('makeExplainRenderer', () => {
       { step: 'consent_poll', phase: 'start', url: 'https://ps/pending' },
       { step: 'consent_poll', phase: 'done', status: 200 },
     ])
-    expect(objs[0].description).toBe('Poll the pending URL — checking whether the person has acted. `Prefer: wait=45` long-polls so the response returns immediately on consent rather than burning round-trips.')
+    expect(objs[0].description).toBe('Poll the pending URL — checking whether the person has acted. `Prefer: wait=` long-polls so the response returns as soon as they do rather than burning round-trips.')
     expect(objs[0].summary).toBe('agent → person server · poll → 202 still pending')
     expect(objs[1].description).toBe('Still pending — the person has not acted yet.')
     // heartbeat repeats: same lines suppressed
@@ -256,6 +256,17 @@ describe('makeExplainRenderer', () => {
   })
 
   // The R3 entry step + the auth-token endpoint's 200 (consent already on file) branch.
+  it('narrates resource metadata and vocabulary discovery', () => {
+    const objs = collect([
+      { step: 'resource_metadata_request', phase: 'start', url: 'https://r/.well-known/aauth-resource.json', method: 'GET' },
+      { step: 'resource_metadata_request', phase: 'done', status: 404 },
+      { step: 'vocabulary_request', phase: 'start', url: 'https://r/openapi.json', method: 'GET' },
+      { step: 'vocabulary_request', phase: 'done', status: 200 },
+    ])
+    expect(objs.map((o) => o.step)).toEqual(['resource_metadata', 'resource_metadata', 'vocabulary', 'vocabulary'])
+    expect(objs[1].description).toBe('No metadata: the agent calls with what it holds and follows `AAuth-Requirement`.')
+  })
+
   it('maps the R3 authorize_request entry and the cached-consent auth_token_endpoint', () => {
     const objs = collect([
       { step: 'r3_authorize_request', phase: 'start', url: 'https://r/authorize', method: 'POST' },
@@ -264,11 +275,11 @@ describe('makeExplainRenderer', () => {
       { step: 'ps_token_request', phase: 'done', status: 200 },
     ])
     expect(objs[0].step).toBe('authorize_request')
-    expect(objs[0].description).toBe("POST the requested operations to the resource's authorize endpoint, signed with your agent token.")
+    expect(objs[0].description).toBe("POST what the call needs — the R3 operations, or the connected account — to the resource's `authorization_endpoint`, signed with the person token.")
     expect(objs[1].step).toBe('authorize_request')
     expect(objs[1].response).toBeDefined()
     expect(objs[2].step).toBe('auth_token_endpoint')
-    expect(objs[2].description).toBe('POST the resource token to the person server `auth_token_endpoint` (renamed from `token_endpoint` in AAuth -11) to mint an auth token. `Prefer: wait=45` long-polls — the server may hold the connection up to 45s before returning.')
+    expect(objs[2].description).toBe('POST the resource token to the person server `auth_token_endpoint` (renamed from `token_endpoint` in AAuth -11) to mint an auth token. If the person has to decide, the server answers 202 with a pending URL to poll.')
     expect(objs[3].step).toBe('auth_token_endpoint')
     expect(objs[3].response).toBeDefined()
   })

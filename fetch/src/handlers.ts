@@ -7,6 +7,7 @@ import {
   evictCachedMetadata,
 } from '@aauth/local-keys'
 import {
+  AAuthFetchError,
   createAAuthFetch,
   createSignedFetch,
   exchangeToken,
@@ -190,11 +191,11 @@ export function savePersonServerMetadata(
 
 /**
  * A failure that suggests the cached PS endpoint is stale (moved or gone): a
- * 404/410 from the token endpoint, or a network/DNS error reaching it. NOT a 401
+ * 404/410 from a token endpoint, or a network/DNS error reaching it. NOT a 401
  * (the normal auth-token challenge) or a 5xx (transient server error).
  */
 function isStaleEndpointError(err: unknown): boolean {
-  if (err instanceof TokenExchangeError) return err.status === 404 || err.status === 410
+  if (err instanceof TokenExchangeError || err instanceof AAuthFetchError) return err.status === 404 || err.status === 410
   // fetch() rejects with a TypeError on DNS/connection failures.
   return err instanceof TypeError
 }
@@ -297,9 +298,9 @@ function fail(message: string, extra?: Record<string, unknown>): void {
   process.exitCode = 1
 }
 
-// --poll-timeout: seconds to wait for the person's consent (default lives in
-// pollDeferred: 900). Invalid input throws rather than silently producing a
-// NaN deadline that would time out immediately.
+// --poll-timeout: seconds to wait for the person's consent (default 900, in
+// pollDeferred and createAAuthFetch). Invalid input throws rather than
+// silently producing a NaN deadline that would time out immediately.
 function pollTimeoutSeconds(args: { pollTimeout?: string }): number | undefined {
   if (args.pollTimeout === undefined) return undefined
   const n = Number(args.pollTimeout)
@@ -564,7 +565,7 @@ export async function handleFullFlow(
     url: string; agentProvider?: string; browser?: boolean; nonInteractive: boolean; explain: boolean; debug: boolean;
     loginHint?: string; domainHint?: string; tenant?: string; justification?: string;
     promptLogin?: boolean; promptConsent?: boolean; pollTimeout?: string;
-    emit?: boolean; sessionToken?: string;
+    emit?: boolean; sessionToken?: string; account?: string;
   },
   init: RequestInit,
   getKeyMaterial: GetKeyMaterial,
@@ -591,6 +592,9 @@ export async function handleFullFlow(
     // agent package still calls this credential `opaqueToken` on its options — the
     // protocol only named it (`session token`) in -11.
     opaqueToken: args.sessionToken,
+    // --account: the connected upstream account at an account-authorization
+    // resource (AAuth `account` extension).
+    ...(args.account ? { account: args.account } : {}),
     onAuthToken: args.emit
       ? (authToken, expiresIn) => { minted = { authToken, expiresIn } }
       : undefined,

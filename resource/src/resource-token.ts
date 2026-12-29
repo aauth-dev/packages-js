@@ -41,6 +41,14 @@ export type PersonTokenReference = PresentedTokenReference
 
 export type PresentedToken = VerifiedPersonToken | VerifiedAuthToken | PresentedTokenReference
 
+/**
+ * The account a resource token names. A plain string is the account id; the
+ * object form adds a human-readable `label` (an email, a username, a workspace
+ * name). Emitted as `{ id, label }` when a label is given, else as the plain
+ * string id.
+ */
+export type ResourceTokenAccount = string | { id: string; label?: string }
+
 export interface ResourceTokenOptions {
   /** `iss` — the resource's own server identifier. */
   resource: string
@@ -56,8 +64,9 @@ export interface ResourceTokenOptions {
   /** JWK thumbprint (RFC 7638) of the agent's current signing key. For a
    *  parent-mediated sub-agent authorization this is the sub-agent's key. */
   agentJkt: string
-  /** Space-separated scope values. REQUIRED unless `connectionOnly` is set:
-   *  `scope` present means the PS will issue an auth token, so pass the scopes
+  /** Space-separated scope values. REQUIRED unless `connectionOnly` is set or
+   *  `account` is given (an account authorization token, below): `scope`
+   *  present means the PS will issue a scoped auth token, so pass the scopes
    *  the request needs. An R3-only resource that expresses everything through
    *  `r3_uri` still states a scope, because the claim is REQUIRED on a token
    *  that authorizes anything. */
@@ -67,10 +76,27 @@ export interface ResourceTokenOptions {
    * carries `interaction_code` and NO `scope`, so the PS drives the resource's
    * interaction and terminates with `connection_established` instead of issuing
    * an auth token. Requires `interactionCode`; forbids `scope` and `r3`.
+   *
+   * The same shape is what an account-authorization request answers when the
+   * account is not known yet (an opaque resource, no account named): only
+   * `interaction_code`. The PS runs the interaction, and the resource's
+   * callback carries a fresh account token naming the account the person
+   * connected.
    */
   connectionOnly?: boolean
-  /** Echoes the `account` parameter of the request that produced this token. */
-  account?: string
+  /**
+   * The account this token is about: a string id, or `{ id, label? }`. Emitted
+   * as `{ id, label }` when a label is given, else as the plain string id.
+   *
+   * With a `scope`, it echoes the `account` parameter of the request that
+   * produced the token. Without a `scope` (and without `connectionOnly`) it
+   * makes an **account authorization** token: the agent asks the PS to let it
+   * act for this account at this resource. Such a token carries no `scope` and
+   * no R3 reference; `interactionCode` is optional on it — present when the
+   * resource's own interaction must run first (account not connected, scopes
+   * not held, re-auth needed).
+   */
+  account?: ResourceTokenAccount
   /** Overrides the `tenant` copied from the person token. */
   tenant?: string
   /**
@@ -149,12 +175,35 @@ function presentedRef(token: PresentedToken | undefined): Required<Pick<Presente
   return ref
 }
 
+/** Validate and normalize `account` to its claim value: the `{ id, label }`
+ *  object when a label is known, else the plain string id. */
+function accountClaim(account: ResourceTokenAccount): string | { id: string; label: string } {
+  if (typeof account === 'string') {
+    if (!account) throw new AAuthTokenError('invalid_account', 'account must be a non-empty string')
+    return account
+  }
+  if (!account || typeof account !== 'object' || typeof account.id !== 'string' || !account.id) {
+    throw new AAuthTokenError('invalid_account', 'account must be a non-empty string or { id, label? } with a non-empty id')
+  }
+  const { id, label } = account
+  if (label !== undefined && typeof label !== 'string') {
+    throw new AAuthTokenError('invalid_account', 'account label must be a string')
+  }
+  return label ? { id, label } : id
+}
+
 /**
  * Mint a resource token (`typ: aa-resource+jwt`).
  *
  * The resource signs it and hands it to the agent in a
  * `requirement=auth-token` challenge; the agent forwards it to its PS (or the
  * resource's AS) to obtain an auth token.
+ *
+ * Three shapes:
+ * - **scoped** — `scope` (and optionally `r3`, `account`, `interactionCode`);
+ * - **account authorization** — `account` and no `scope`: no R3 reference,
+ *   `interactionCode` optional;
+ * - **connection-only** — `connectionOnly` with `interactionCode`, no `scope`.
  */
 export async function createResourceToken(
   options: ResourceTokenOptions,
@@ -190,6 +239,7 @@ export async function createResourceToken(
   if (typeof agentJkt !== 'string' || !agentJkt) {
     throw new AAuthTokenError('invalid_agent_jkt', 'agentJkt is REQUIRED')
   }
+  const accountValue = account !== undefined ? accountClaim(account) : undefined
   if (connectionOnly) {
     if (scope !== undefined) {
       throw new AAuthTokenError(
@@ -209,8 +259,20 @@ export async function createResourceToken(
         'A connection-only resource token authorizes no operations and carries no R3 reference',
       )
     }
+  } else if (scope === undefined && account !== undefined) {
+    // Account authorization: the PS classifies a token with `account` and no
+    // `scope` (and no R3) as a request to act for that account.
+    if (r3) {
+      throw new AAuthTokenError(
+        'invalid_r3_reference',
+        'An account authorization resource token carries no R3 reference — R3 needs a scope',
+      )
+    }
   } else if (typeof scope !== 'string' || !scope) {
-    throw new AAuthTokenError('invalid_scope', 'scope is a REQUIRED resource token claim')
+    throw new AAuthTokenError(
+      'invalid_scope',
+      'scope is a REQUIRED resource token claim unless the token is connection-only or names an account',
+    )
   }
   if (interactionCode !== undefined && (typeof interactionCode !== 'string' || !interactionCode)) {
     throw new AAuthTokenError('invalid_interaction_code', 'interactionCode must be a non-empty string')
@@ -255,7 +317,7 @@ export async function createResourceToken(
   // nothing, terminate with connection_established".
   if (scope !== undefined) payload.scope = scope
 
-  if (account !== undefined) payload.account = account
+  if (accountValue !== undefined) payload.account = accountValue
 
   // REQUIRED when the person token carried one, copied unchanged. A resource
   // MUST NOT omit it: the PS resolves the person token by `presented_jti`

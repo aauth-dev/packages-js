@@ -125,7 +125,7 @@ const AUTH_TOKEN_ENDPOINT: StepSpec = {
       : ok(s)
         ? `agent → person server · resource-token → ${s} + auth-token (consent on file)`
         : `agent → person server · resource-token → ${s ?? '…'}`,
-  req: 'POST the resource token to the person server `auth_token_endpoint` (renamed from `token_endpoint` in AAuth -11) to mint an auth token. `Prefer: wait=45` long-polls — the server may hold the connection up to 45s before returning.',
+  req: 'POST the resource token to the person server `auth_token_endpoint` (renamed from `token_endpoint` in AAuth -11) to mint an auth token. If the person has to decide, the server answers 202 with a pending URL to poll.',
   res: (s) =>
     s === 202
       ? 'User interaction required before the auth token is issued (`AAuth-Requirement: requirement=interaction`) — the person must approve in a browser; the agent polls the pending `location` until they do.'
@@ -178,9 +178,30 @@ const STEPS: Record<string, StepSpec> = {
   },
   r3_authorize_request: {
     display: 'authorize_request',
-    summary: 'agent → resource · operations request (agent-token) → resource-token',
-    req: "POST the requested operations to the resource's authorize endpoint, signed with your agent token.",
-    res: 'Received a resource token scoped to those operations.',
+    summary: 'agent → resource · authorization request (person-token) → resource-token',
+    req: "POST what the call needs — the R3 operations, or the connected account — to the resource's `authorization_endpoint`, signed with the person token.",
+    res: 'Received a resource token for it.',
+  },
+  connections_request: {
+    display: 'connections_request',
+    summary: 'agent → resource · person-token → connected accounts',
+    req: 'List the upstream accounts the person has connected at this resource, signed with the person token.',
+    res: 'Received the connected accounts.',
+  },
+  resource_metadata_request: {
+    display: 'resource_metadata',
+    summary: 'agent → resource · metadata discovery',
+    req: "Fetch the resource's metadata at `/.well-known/aauth-resource.json`: its authorization endpoint, account connection and vocabularies decide how the agent opens the call.",
+    res: (s) =>
+      ok(s)
+        ? "Received the resource's metadata."
+        : 'No metadata: the agent calls with what it holds and follows `AAuth-Requirement`.',
+  },
+  vocabulary_request: {
+    display: 'vocabulary',
+    summary: 'agent → resource · vocabulary document',
+    req: 'Fetch the vocabulary document the resource publishes in `r3_vocabularies`: it names the operation this call is and the access mode the operation declares.',
+    res: 'Received the vocabulary document.',
   },
   challenge_received: {
     display: 'requirement_parsed',
@@ -200,6 +221,7 @@ const STEPS: Record<string, StepSpec> = {
   // emits and under the endpoint-shaped spelling, so a rename on that side drops
   // the payload into the same narration rather than falling through unlabelled.
   person_token_request: PERSON_TOKEN_ENDPOINT,
+  ps_person_token_request: PERSON_TOKEN_ENDPOINT,
   person_token_endpoint: PERSON_TOKEN_ENDPOINT,
   ps_token_request: AUTH_TOKEN_ENDPOINT,
   auth_token_endpoint: AUTH_TOKEN_ENDPOINT,
@@ -223,7 +245,7 @@ const STEPS: Record<string, StepSpec> = {
         : ok(s)
           ? `agent → person server · poll → ${s} + auth-token (person approved)`
           : `agent → person server · poll → ${s ?? '…'}`,
-    req: 'Poll the pending URL — checking whether the person has acted. `Prefer: wait=45` long-polls so the response returns immediately on consent rather than burning round-trips.',
+    req: 'Poll the pending URL — checking whether the person has acted. `Prefer: wait=` long-polls so the response returns as soon as they do rather than burning round-trips.',
     res: (s) =>
       s === 202
         ? 'Still pending — the person has not acted yet.'

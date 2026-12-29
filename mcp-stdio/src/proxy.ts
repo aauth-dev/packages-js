@@ -9,12 +9,13 @@ export type ProxyFetch = (url: string | URL, init?: RequestInit) => Promise<Resp
 /**
  * Serialize the requests that can trigger an AAuth flow.
  *
- * `createAAuthFetch` has no internal mutex. A fresh flow against a resource is
- * now several round trips — 401 `requirement=person-token`, POST the PS's
- * `person_token_endpoint`, retry, 401 `requirement=auth-token`, POST the PS's
- * `auth_token_endpoint` (possibly with a browser interaction in between),
- * retry — so the window in which concurrent requests would each start their own
- * flow, and each open their own browser tab, is wider than it was under -10.
+ * `createAAuthFetch` serializes only the acquisition of a held auth token
+ * (the client's per-key lease), not a whole flow. A fresh flow against a
+ * resource is several round trips — 401 `requirement=person-token`, POST the
+ * PS's `person_token_endpoint`, retry, 401 `requirement=auth-token`, POST the
+ * PS's `auth_token_endpoint` (possibly with a browser interaction in between),
+ * retry — so concurrent requests would each start their own flow, and each
+ * open their own browser tab.
  *
  * Only POSTs are gated. The transport's GET is the long-lived SSE stream and
  * must never wait behind an auth flow.

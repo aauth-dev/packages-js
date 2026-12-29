@@ -16,40 +16,47 @@ npm install @aauth/agent
 
 ### `createAAuthFetch(options): FetchLike`
 
-Creates a protocol-aware fetch that handles the full AAuth flow: signs requests, obtains a person token when a resource challenges with `requirement=person-token`, parses 401 `AAuth-Requirement` challenges, exchanges resource tokens with the person server, caches auth tokens, handles `AAuth-Access` session tokens, and retries.
+A fetch that runs the AAuth flow for whatever it calls, built on [the AAuth client](#the-aauth-client) — the same agent side as `@aauth/proxy` (mcp.aauth.dev). It signs every request, and:
+
+- holds person, auth and session tokens per resource, account and mission, and opens the next call with the one it holds;
+- reads the resource's `/.well-known/aauth-resource.json`. When the request is an operation in a vocabulary the resource publishes (`r3_vocabularies`: OpenAPI by method and path, MCP by `tools/call` tool name), the operation's `x-aauth-access-mode` (else the resource's `access_mode`) decides the opening credential — authorize-first at the resource's `authorization_endpoint`, a person token, per-call proposals;
+- at a resource that publishes `connection`, opens with the account token (account authorization; `account` names which connected account);
+- follows `AAuth-Requirement` for everything else (`person-token`, `auth-token` step-ups and per-call proposals, `interaction`), and tracks `AAuth-Budget` on held tokens.
+
+The client is non-blocking; this fetch is not. An interaction goes to `onInteraction`, and the pending URL is polled until it settles or `maxPollDuration` (default 900 s per wait) runs out; then the call is made again with what the pending delivered.
+
+The response is the resource's own, unread, status and headers intact — a 401 that carries no requirement this agent can satisfy included. When the flow stops short of the resource's answer (the PS refuses, the authorization endpoint refuses, nothing settles in time) the promise rejects with `AAuthFetchError` (`status`, `body`: what the refusing party said).
 
 ```ts
-import { createAAuthFetch } from '@aauth/agent'
+import { createAAuthFetch, AAuthFetchError } from '@aauth/agent'
 
 const fetch = createAAuthFetch({
   getKeyMaterial: async () => ({
     signingKey: privateKeyJwk,
-    signatureKey: { type: 'jwt', jwt: agentToken }
+    signatureKey: { type: 'jwt', jwt: agentToken },
   }),
-  // Person server — the `ps` claim of the agent token.
-  authServerUrl: 'https://ps.example',
-  // Optional: declare protocol capabilities
-  capabilities: ['interaction', 'clarification'],
-  // Optional: the mission the agent is operating under, as the base64url
-  // SHA-256 of the approved mission blob. Forwarded when a person token is
-  // requested; it then flows person token → resource token → auth token.
+  // Person server. Defaults to the agent token's `ps` claim.
+  personServerUrl: 'https://ps.example',
+  // Optional: the mission, as the base64url SHA-256 of the approved mission
+  // blob. Sent on person token requests; it then flows person token →
+  // resource token → auth token.
   missionS256: 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk',
-  // Optional callbacks
   onInteraction: (url, code) => {
     console.log(`Visit ${url}?code=${code}`)
-  },
-  onClarification: async (question) => {
-    return prompt(question)
   },
   // Optional hints for the person server
   justification: 'Read project files',
   loginHint: 'user@example.com',
   tenant: 'acme.com',
   domainHint: 'acme.com',
+  // Optional: which connected upstream account, at an account-authorization resource
+  account: 'user@example.com',
 })
 
 const response = await fetch('https://resource.example/api')
 ```
+
+Other options: `personServerMetadata` / `onMetadata` (a cached `/.well-known/aauth-person.json`, and the hook to persist a fetched one), `capabilities` (to the PS in the token request bodies — default `['interaction']` — and as `AAuth-Capabilities` on resource requests when given), `prompt`, `onAuthToken(token, expiresIn)`, `onPersonToken(token, resource)`, `onOpaqueToken(sessionToken)` and `opaqueToken` (seed a session token), `onEvent` (the step-by-step event stream `@aauth/fetch --explain` renders), and `tokens` (a `TokenStore`; memory by default). Request bodies are strings or `URLSearchParams`: a per-call retry presents exactly the body the proposal was approved for.
 
 There is no `AAuth-Mission` header in protocol -11 — it and its IANA registration were removed. A mission reaches a resource only inside a PS-issued token, as the `mission_s256` claim.
 
@@ -77,27 +84,6 @@ Present the token in place of the agent token:
 ```http
 Signature-Key: sig=jwt;jwt="<person token>"
 ```
-
-### `createPersonTokenCache(options): PersonTokenCache`
-
-Caches person tokens per `(resource, mission_s256)` — a person token is scoped to one resource and, when it carries `mission_s256`, to one mission.
-
-```ts
-import { createPersonTokenCache } from '@aauth/agent'
-
-const personTokens = createPersonTokenCache({
-  signedFetch: psSignedFetch,
-  personServerUrl: 'https://ps.example',
-})
-
-const token = await personTokens.get('https://resource.example', missionS256)
-
-// One rotation of the agent's signing key invalidates every cached token at
-// once — they all bind that key through `cnf`. Flush and re-request lazily.
-personTokens.clear()
-```
-
-`set(resource, missionS256, token, expiresIn)` seeds a token obtained elsewhere, such as the `person_tokens` map a PS returns with a mission approval.
 
 ### `createSignedFetch(getKeyMaterial, options?): FetchLike`
 
@@ -147,7 +133,7 @@ Fetches and validates `/.well-known/aauth-person.json`. Both `auth_token_endpoin
 
 ### `pollDeferred(options): Promise<DeferredResult>`
 
-Polls a 202 Location URL until a terminal response. Handles `Retry-After`, `Prefer: wait`, clarification chat, and interaction codes.
+Polls a 202 Location URL until a terminal response. Handles `Retry-After`, `Prefer: wait`, and interaction codes.
 
 ```ts
 import { pollDeferred } from '@aauth/agent'
@@ -161,9 +147,38 @@ const { response, error } = await pollDeferred({
 })
 ```
 
+## The AAuth client
+
+The full agent side of the protocol, moved from `@aauth/proxy` (aauth-dev/proxy#40). It is the same code mcp.aauth.dev runs: authorize-first at a resource's `authorization_endpoint` with a `ScopePolicy`, one held auth token per (resource, account, mission), account authorization at resources that publish `connection`, per-call proposals, `AAuth-Budget` tracking, and connections. Everything is non-blocking: an interaction comes back for the caller to put in front of the person.
+
+```ts
+import { invokeOperation, createMemoryTokenStore } from '@aauth/agent'
+
+const cfg = { psUrl, agentPrivateJwk, agentToken, tokens: createMemoryTokenStore() }
+const resource = { resource: 'api.example', origin: 'https://api.example', issuer: 'https://api.example', authorization_endpoint: 'https://api.example/authorize' }
+
+const result = await invokeOperation(cfg, resource, {
+  operationId: 'listItems',
+  vocabulary: 'urn:aauth:vocabulary:openapi',
+  method: 'GET',
+  path: '/items',
+  accessMode: 'auth-token',
+  entryFor: (opId) => ({ operationId: opId }),
+})
+// result.kind: 'result' | 'interaction' | 'pending' | 'skipped'
+```
+
+- `invokeOperation(cfg, resource, op, opts?)` makes one non-blocking attempt; `invokeOperationComplete(...)` drives interactions to completion through a callback.
+- `connectAtResource`, `pollConnection`, `listConnections`, `disconnectAll` manage the person's upstream accounts at a resource.
+- `obtainPersonToken`, `adoptSettled`, `holdAccountToken`, `listTokens`, `flushTokens`, `forgetTokens` manage held tokens; `TokenStore` (`createMemoryTokenStore`, or your own) is where they live.
+- `AAuthClientConfig.log` receives `aauth.call` and `token.*` events.
+- `InvokeOptions.raw` hands back the operation's own response unread (`result.response`); `AAuthClientConfig.psMetadata` supplies the PS metadata; `AAuthClientConfig.httpsigFetch` stands in for httpsig's `fetch` so a host can watch every signed request. `createAAuthFetch` is built on these three.
+
+The client has no `node:*` imports. A filesystem token store is a host concern (`@aauth/proxy` keeps `createFsTokenStore`).
+
 ## Protocol primitives
 
-Header parsing (`parseRequirementHeader`, `buildCapabilitiesHeader`, …), `access_mode` planning, token `typ` and `dwk` constants, and JWT decoding live in [`@aauth/protocol`](../protocol). This package consumes them and defines none of them.
+Header parsing (`parseRequirementHeader`, `buildCapabilitiesHeader`, …), `access_mode` planning, token `typ` and `dwk` constants, and JWT decoding live in [`@aauth/protocol`](../protocol), and the helpers above consume them. The client keeps its own `planAccessMode` and JWT decoding, moved with it from `@aauth/proxy`: they use `atob` rather than `Buffer`, and the reasons `planAccessMode` gives are the ones the proxy has always shown the model.
 
 ## Key Material Callback
 

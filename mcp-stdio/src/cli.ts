@@ -58,8 +58,8 @@ const innerFetch = createAAuthFetch({
   // The PS whose metadata carries `person_token_endpoint` (person-token hop) and
   // `auth_token_endpoint` (the -11 name for what -10 called `token_endpoint`).
   ...(personServerUrl ? { personServerUrl } : {}),
-  // pollDeferred and the PS/resource interaction paths call this as
-  // (url, code) — the interaction endpoint first, the user-visible code second.
+  // createAAuthFetch calls this as (url, code) — the interaction endpoint
+  // first, the user-visible code second — for a PS or resource interaction.
   onInteraction: (url: string, code: string) => {
     const interactionUrl = `${url}?code=${code}`
     console.error(`[aauth-stdio] Opening browser for consent: ${interactionUrl}`)

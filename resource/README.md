@@ -110,6 +110,32 @@ the values compare.
 | `metadata_fetch_failed` | `{iss}/.well-known/{dwk}` could not be read |
 | `invalid_configuration` | `accept` or `resource` was not supplied correctly |
 
+**A discovery failure keeps its cause.** When the issuer's metadata or JWKS
+could not be fetched, the error's `cause` is what the key resolver threw. With
+`@hellocoop/httpsig` 2.9.0 or later that is a `KeyFetchError`. Its `transient`
+is true for a timeout, a fetch that failed before a response, and a 5xx or
+429: the token was never judged. A resource can answer that `503` with
+`Retry-After` (from `retryAt`, when the resolver will fetch again) rather than
+as an invalid token:
+
+```js
+import { isKeyFetchError } from '@hellocoop/httpsig'
+
+try {
+  await verifyToken({ jwt, httpSignatureThumbprint, resource, accept, keyResolver })
+} catch (err) {
+  const cause = err instanceof AAuthTokenError ? err.cause : undefined
+  if (isKeyFetchError(cause) && cause.transient) {
+    const seconds = Math.max(1, Math.ceil(((cause.retryAt ?? Date.now()) - Date.now()) / 1000))
+    return new Response(JSON.stringify({ error: 'temporarily_unavailable' }), {
+      status: 503,
+      headers: { 'content-type': 'application/json', 'retry-after': String(seconds) },
+    })
+  }
+  throw err
+}
+```
+
 **Order matters, and expiry comes late.** Structural checks that need no
 authentication run first — a claim absent or of the wrong type says the bytes
 are not a well-formed AAuth token, whoever wrote them. Everything that
@@ -185,6 +211,23 @@ await createResourceToken(
   sign,
 )
 ```
+
+An **account authorization** token — the answer to `POST <authorization_endpoint> { account, scope? }`,
+asking the PS to let the agent act for one account at this resource — carries `account` and no
+`scope`, no R3 reference. `interactionCode` is optional on it: pass one when the resource's own
+interaction must run first (account not connected, scopes not held, re-auth needed). `account` is a
+string id or `{ id, label? }`; it is emitted as `{ id, label }` when a label is given, else as the
+plain string:
+
+```ts
+await createResourceToken(
+  { resource, audience, presentedToken, agentJkt, kid, account: { id: accountId, label: email }, interactionCode },
+  sign,
+)
+```
+
+When the account is not known yet (an opaque resource, no account named) the answer is the
+connection-only shape above: only `interaction_code`.
 
 `interactionCode` is emitted as the flat `interaction_code` claim; the PS composes
 `{interaction_endpoint}?code=…` from the resource's published metadata. The nested
