@@ -161,9 +161,37 @@ const { response, error } = await pollDeferred({
 })
 ```
 
+## The AAuth client
+
+The full agent side of the protocol, moved from `@aauth/proxy` (aauth-dev/proxy#40). It is the same code mcp.aauth.dev runs: authorize-first at a resource's `authorization_endpoint` with a `ScopePolicy`, one held auth token per (resource, account, mission), account authorization at resources that publish `connection`, per-call proposals, `AAuth-Budget` tracking, and connections. Everything is non-blocking: an interaction comes back for the caller to put in front of the person.
+
+```ts
+import { invokeOperation, createMemoryTokenStore } from '@aauth/agent'
+
+const cfg = { psUrl, agentPrivateJwk, agentToken, tokens: createMemoryTokenStore() }
+const resource = { resource: 'api.example', origin: 'https://api.example', issuer: 'https://api.example', authorization_endpoint: 'https://api.example/authorize' }
+
+const result = await invokeOperation(cfg, resource, {
+  operationId: 'listItems',
+  vocabulary: 'urn:aauth:vocabulary:openapi',
+  method: 'GET',
+  path: '/items',
+  accessMode: 'auth-token',
+  entryFor: (opId) => ({ operationId: opId }),
+})
+// result.kind: 'result' | 'interaction' | 'pending' | 'skipped'
+```
+
+- `invokeOperation(cfg, resource, op, opts?)` makes one non-blocking attempt; `invokeOperationComplete(...)` drives interactions to completion through a callback.
+- `connectAtResource`, `pollConnection`, `listConnections`, `disconnectAll` manage the person's upstream accounts at a resource.
+- `obtainPersonToken`, `adoptSettled`, `holdAccountToken`, `listTokens`, `flushTokens`, `forgetTokens` manage held tokens; `TokenStore` (`createMemoryTokenStore`, or your own) is where they live.
+- `AAuthClientConfig.log` receives `aauth.call` and `token.*` events.
+
+The client has no `node:*` imports. A filesystem token store is a host concern (`@aauth/proxy` keeps `createFsTokenStore`).
+
 ## Protocol primitives
 
-Header parsing (`parseRequirementHeader`, `buildCapabilitiesHeader`, …), `access_mode` planning, token `typ` and `dwk` constants, and JWT decoding live in [`@aauth/protocol`](../protocol). This package consumes them and defines none of them.
+Header parsing (`parseRequirementHeader`, `buildCapabilitiesHeader`, …), `access_mode` planning, token `typ` and `dwk` constants, and JWT decoding live in [`@aauth/protocol`](../protocol), and the helpers above consume them. The client keeps its own `planAccessMode` and JWT decoding, moved with it from `@aauth/proxy`: they use `atob` rather than `Buffer`, and the reasons `planAccessMode` gives are the ones the proxy has always shown the model.
 
 ## Key Material Callback
 
