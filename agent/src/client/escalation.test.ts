@@ -27,7 +27,7 @@ const { mockSignedFetch, mockRouteOperation, mockListOperations } = vi.hoisted((
 }))
 vi.mock('@hellocoop/httpsig', () => ({ fetch: mockSignedFetch }))
 
-const { invokeOperation, listTokens, createMemoryTokenStore } = await import('../index.js')
+const { invokeOperation, invokeOperationComplete, listTokens, createMemoryTokenStore } = await import('../index.js')
 
 async function invokeAtResource(
   cfg: ProxyConfig,
@@ -595,5 +595,25 @@ describe('session-token resources', () => {
     expect(second.headers.authorization).toBe('AAuth sess_abc')
     // The session token must be covered by the signature.
     expect(second.components).toContain('authorization')
+  })
+})
+
+describe('invokeOperationComplete', () => {
+  it("makes the call again with the session token a resource's own consent settled with", async () => {
+    mockSignedFetch
+      .mockResolvedValueOnce(
+        makeResponse(202, { status: 'pending' }, {
+          location: 'https://res.example/pending/1',
+          'aauth-requirement': 'requirement=interaction; url="https://res.example/approve"; code="C-1"',
+        }),
+      )
+      .mockResolvedValueOnce(makeResponse(200, { status: 'authorized' }, { 'aauth-access': 'sess_abc' }))
+      .mockResolvedValueOnce(makeResponse(200, { ok: true }))
+
+    const op = { operationId: 'whoami', vocabulary: '', method: 'GET', path: '/whoami', entryFor: (id: string) => ({ operationId: id }) }
+    const done = await invokeOperationComplete(config(), l1(), op, vi.fn())
+
+    expect(done).toEqual({ status: 200, body: { ok: true } })
+    expect(mockSignedFetch.mock.calls[2][1].headers?.authorization).toBe('AAuth sess_abc')
   })
 })

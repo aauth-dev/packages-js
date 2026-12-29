@@ -340,6 +340,49 @@ describe('createAAuthFetch', () => {
     })
   })
 
+  // The resource holds the request itself: 202, requirement=interaction and a
+  // Location on its own origin. No PS takes part.
+  describe('a 202 from the resource itself', () => {
+    const held = (n: number) =>
+      json(202, { status: 'pending' }, { location: `${RES}/pending/${n}`, 'aauth-requirement': `requirement=interaction; url="${RES}/approve"; code="C-${n}"` })
+    const isPoll = (c: Call) => c.url.startsWith(`${RES}/pending/`)
+
+    it('makes the call again with the session token its consent settled with', async () => {
+      // With no vocabulary, a resource-wide access_mode does not plan the call.
+      wellKnown[`${RES}/.well-known/aauth-resource.json`] = { issuer: RES, access_mode: 'session-token' }
+      let asked = 0
+      handle = (c) => {
+        if (isPoll(c)) return json(200, { status: 'authorized' }, { 'aauth-access': 's-1' })
+        return c.headers.authorization === 'AAuth s-1' ? json(200, { ok: true }) : held(++asked)
+      }
+      const onInteraction = vi.fn()
+      const onOpaqueToken = vi.fn()
+      const fetch = createAAuthFetch({ getKeyMaterial: async () => keyMaterial(), onInteraction, onOpaqueToken })
+      const res = await fetch(`${RES}/me`)
+      expect(await res.json()).toEqual({ ok: true })
+      expect(onInteraction).toHaveBeenCalledTimes(1)
+      expect(onOpaqueToken).toHaveBeenCalledWith('s-1')
+      expect(calls.at(-1)).toMatchObject({ typ: 'aa-agent+jwt', headers: { authorization: 'AAuth s-1' } })
+    })
+
+    it('does so when it already holds a person token for the resource', async () => {
+      const personToken = jwt('aa-person+jwt', { aud: RES })
+      let asked = 0
+      handle = (c) => {
+        if (c.url === `${PS}/person`) return json(200, { person_token: personToken, expires_in: 3600 })
+        if (c.url === `${RES}/docs`) return c.typ === 'aa-person+jwt' ? json(200, {}) : json(401, {}, { 'aauth-requirement': 'requirement=person-token' })
+        if (isPoll(c)) return json(200, { status: 'authorized' }, { 'aauth-access': 's-1' })
+        return c.headers.authorization === 'AAuth s-1' ? json(200, { ok: true }) : held(++asked)
+      }
+      const onInteraction = vi.fn()
+      const fetch = createAAuthFetch({ getKeyMaterial: async () => keyMaterial(), personServerUrl: PS, onInteraction })
+      await fetch(`${RES}/docs`)
+      const res = await fetch(`${RES}/me`)
+      expect(await res.json()).toEqual({ ok: true })
+      expect(onInteraction).toHaveBeenCalledTimes(1)
+    })
+  })
+
   describe('declared operations (OpenAPI vocabulary)', () => {
     const DOC = `${RES}/openapi.json`
     function r3Resource(mode: string, extra: Record<string, unknown> = {}): void {

@@ -204,6 +204,12 @@ export interface InvokeOptions {
    */
   authToken?: string
   /**
+   * The session token a resource's own consent settled with (`AAuth-Access` on
+   * the pending URL). Presented as the opening credential whatever the access
+   * mode, so the retry does not draw the same consent again.
+   */
+  sessionToken?: string
+  /**
    * Hand back the operation's own response unread on `result.response` —
    * status, headers and body stream intact — instead of reading it into
    * `body`. For a host that is itself a fetch (createAAuthFetch). A result
@@ -1605,6 +1611,8 @@ export async function invokeOperation(
         held = rec
       }
     }
+  } else if (opts.sessionToken) {
+    cred = { kind: 'session', token: opts.sessionToken }
   } else if (accountMode) {
     const opened = await openWithAccountToken(cfg, l1, missionS256, opts.account, needPS)
     if (opened.kind !== 'cred') return opened
@@ -1814,22 +1822,25 @@ export async function invokeOperation(
  * Drive one invocation to completion: perform each interaction via
  * `onInteraction`, poll until it resolves, and retry. `invokeOnce` makes one
  * non-blocking attempt (`invokeOperation`, or a host's routing wrapper around
- * it, which may re-plan the call each round). For programmatic and test use;
+ * it, which may re-plan the call each round); it is handed the session token a
+ * resource's own consent settled with, to pass on. For programmatic and test use;
  * an MCP tool surface is non-blocking by design and surfaces interaction URLs
  * to the caller instead.
  */
 export async function completeInvocation(
   cfg: AAuthClientConfig,
   l1: AAuthResource,
-  invokeOnce: () => Promise<InvokeResult>,
+  invokeOnce: (settled: Pick<InvokeOptions, 'sessionToken'>) => Promise<InvokeResult>,
   onInteraction: InteractionHandler,
   maxRounds = 5,
   pollTimeoutMs = 180_000,
   onPoll?: (elapsedMs: number) => void | Promise<void>,
 ): Promise<{ status: number; body: unknown }> {
   const poll = makeAgentPoll(cfg)
+  let settled: Pick<InvokeOptions, 'sessionToken'> = {}
   for (let round = 0; round < maxRounds; round++) {
-    const result = await invokeOnce()
+    const result = await invokeOnce(settled)
+    settled = {}
     if (result.kind === 'result') return { status: result.status, body: result.body }
     if (result.kind === 'skipped') {
       return { status: 0, body: { error: 'access_mode_unsatisfiable', ...result } }
@@ -1843,9 +1854,12 @@ export async function completeInvocation(
     await onInteraction(result.interaction.url, result.interaction.code)
     const completed = await pollUntilDone(poll, result.interaction.pollUrl, pollTimeoutMs, onPoll)
     // A resource-managed consent settles with the session token on the poll
-    // (AAuth-Access); keep it so the retry presents it.
-    const settled = completed.headers.get('aauth-access')
-    if (settled) await keepSession(cfg, l1, settled)
+    // (AAuth-Access); keep it and have the retry present it.
+    const sessionToken = completed.headers.get('aauth-access')
+    if (sessionToken) {
+      await keepSession(cfg, l1, sessionToken)
+      settled = { sessionToken }
+    }
   }
   throw new Error('invoke did not complete after interactions')
 }
@@ -1861,7 +1875,7 @@ export async function invokeOperationComplete(
   onPoll?: (elapsedMs: number) => void | Promise<void>,
   opts: InvokeOptions = {},
 ): Promise<{ status: number; body: unknown }> {
-  return completeInvocation(cfg, l1, () => invokeOperation(cfg, l1, op, opts), onInteraction, maxRounds, pollTimeoutMs, onPoll)
+  return completeInvocation(cfg, l1, (settled) => invokeOperation(cfg, l1, op, { ...opts, ...settled }), onInteraction, maxRounds, pollTimeoutMs, onPoll)
 }
 
 // Signed DELETE to an admin endpoint on the resource (e.g. /admin/tokens).
