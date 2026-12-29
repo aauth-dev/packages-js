@@ -450,6 +450,36 @@ describe('time and key discovery', () => {
       .rejects.toThrow('Failed to fetch metadata')
   })
 
+  it('keeps the resolver error as cause on a metadata fetch failure', async () => {
+    const failing = vi.fn(async () => new Response('nope', { status: 503 }))
+    const jwt = await signTestJwt(keys.issuerPrivate, 'aa-person+jwt', personClaims())
+    const err = await verifyToken(opts(jwt, { fetch: failing })).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(AAuthTokenError)
+    expect((err as AAuthTokenError).code).toBe('metadata_fetch_failed')
+    const cause = (err as AAuthTokenError).cause as { status?: number; message: string }
+    expect(cause).toBeInstanceOf(Error)
+    expect(cause.status).toBe(503)
+    expect(cause.message).toMatch(/HTTP 503/)
+  })
+
+  it('keeps the resolver error as cause on a JWKS fetch failure', async () => {
+    const failure = new Error('JWKS unreachable')
+    const keyResolver = {
+      getMetadata: async () => ({ issuer: PS, jwks_uri: `${PS}/jwks.json` }),
+      getJwks: async () => {
+        throw failure
+      },
+      resolveKey: async () => {
+        throw failure
+      },
+    }
+    const jwt = await signTestJwt(keys.issuerPrivate, 'aa-person+jwt', personClaims())
+    const err = await verifyToken(opts(jwt, { keyResolver })).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(AAuthTokenError)
+    expect((err as AAuthTokenError).code).toBe('invalid_person_token')
+    expect((err as AAuthTokenError).cause).toBe(failure)
+  })
+
   it('caches discovery across calls', async () => {
     const jwt = await signTestJwt(keys.issuerPrivate, 'aa-person+jwt', personClaims())
     await verifyToken(opts(jwt))

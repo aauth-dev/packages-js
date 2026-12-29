@@ -110,6 +110,32 @@ the values compare.
 | `metadata_fetch_failed` | `{iss}/.well-known/{dwk}` could not be read |
 | `invalid_configuration` | `accept` or `resource` was not supplied correctly |
 
+**A discovery failure keeps its cause.** When the issuer's metadata or JWKS
+could not be fetched, the error's `cause` is what the key resolver threw. With
+`@hellocoop/httpsig` 2.9.0 or later that is a `KeyFetchError`. Its `transient`
+is true for a timeout, a fetch that failed before a response, and a 5xx or
+429: the token was never judged. A resource can answer that `503` with
+`Retry-After` (from `retryAt`, when the resolver will fetch again) rather than
+as an invalid token:
+
+```js
+import { isKeyFetchError } from '@hellocoop/httpsig'
+
+try {
+  await verifyToken({ jwt, httpSignatureThumbprint, resource, accept, keyResolver })
+} catch (err) {
+  const cause = err instanceof AAuthTokenError ? err.cause : undefined
+  if (isKeyFetchError(cause) && cause.transient) {
+    const seconds = Math.max(1, Math.ceil(((cause.retryAt ?? Date.now()) - Date.now()) / 1000))
+    return new Response(JSON.stringify({ error: 'temporarily_unavailable' }), {
+      status: 503,
+      headers: { 'content-type': 'application/json', 'retry-after': String(seconds) },
+    })
+  }
+  throw err
+}
+```
+
 **Order matters, and expiry comes late.** Structural checks that need no
 authentication run first — a claim absent or of the wrong type says the bytes
 are not a well-formed AAuth token, whoever wrote them. Everything that
